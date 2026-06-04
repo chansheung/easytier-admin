@@ -8,8 +8,8 @@ tcp_whitelist = []
 udp_whitelist = []
 
 [network_identity]
-network_name = "your-network-name"
-network_secret = "***REMOVED***"
+network_name = "change-me"
+network_secret = "change-me-to-a-random-string"
 
 [flags]
 private_mode = true
