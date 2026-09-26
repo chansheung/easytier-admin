@@ -11,3 +11,4 @@ dist/
 .flowcraft/
 graphify-out/
 release/
+vendor/kcp-sys/*.o
