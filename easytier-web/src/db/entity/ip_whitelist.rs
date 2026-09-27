@@ -8,6 +8,8 @@ pub struct Model {
     pub ip: String,
     pub comment: Option<String>,
     pub hostname: Option<String>,
+    /// guest entries: id of the network secret that whitelisted this ip
+    pub network_secret_id: Option<i64>,
     pub created_by: String,
     pub created_at: chrono::DateTime<chrono::FixedOffset>,
 }

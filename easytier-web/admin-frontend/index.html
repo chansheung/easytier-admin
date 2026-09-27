@@ -298,6 +298,15 @@ body {
 .stat-card .value.red { color: var(--accent-red); }
 
 /* ── Tables ────────────────────────────── */
+td.ip-link {
+  cursor: pointer;
+  text-decoration: underline dotted;
+  text-underline-offset: 3px;
+}
+td.ip-link:hover {
+  color: var(--accent-blue);
+}
+
 .panel-header {
   display: flex;
   align-items: center;
@@ -692,6 +701,21 @@ tr:hover td { background: rgba(26,115,232,0.03); }
   </div>
 </div>
 
+<!-- ═══════ Client Config Modal ═══════ -->
+<div class="modal-overlay" id="client-config-modal">
+  <div class="modal" style="max-width:520px">
+    <h3 id="client-config-title">客户端配置</h3>
+    <div class="form-group">
+      <label>TOML 配置（官方客户端导入即用）</label>
+      <pre id="client-config-value" class="mono" style="margin:0;padding:12px;background:var(--bg-tertiary);border-radius:var(--radius);font-size:12px;line-height:1.6;white-space:pre-wrap;word-break:break-all;max-height:320px;overflow:auto"></pre>
+    </div>
+    <div class="modal-actions">
+      <button class="btn" id="client-config-close">关闭</button>
+      <button class="btn btn-primary" id="client-config-copy">复制配置</button>
+    </div>
+  </div>
+</div>
+
 <!-- ═══════ Create Guest Secret Modal ═══════ -->
 <div class="modal-overlay" id="secret-modal">
   <div class="modal">
@@ -948,7 +972,7 @@ tr:hover td { background: rgba(26,115,232,0.03); }
             actionHtml += ' <button class="btn btn-sm btn-success" data-action="unbind-whitelist" data-wid="' + escapeHtml(e.id) + '">解绑</button>';
           }
           html += "<tr>"
-            + '<td class="mono">' + escapeHtml(e.ip) + "</td>"
+            + '<td class="mono ip-link" data-cip="' + escapeHtml(e.ip) + '" title="点击生成客户端配置">' + escapeHtml(e.ip) + "</td>"
             + "<td>" + escapeHtml(e.comment || "") + "</td>"
             + "<td>" + escapeHtml(hostname || "—") + "</td>"
             + "<td>" + seenHtml + "</td>"
@@ -962,6 +986,37 @@ tr:hover td { background: rgba(26,115,232,0.03); }
       tbody.innerHTML = '<tr><td colspan="6" class="empty-state">' + escapeHtml(err.message) + '</td></tr>';
       });
   }
+
+  // ── Client config from whitelist IP click ──
+  $("#whitelist-tbody").addEventListener("click", function(e) {
+    var cell = e.target.closest("td.ip-link");
+    if (!cell) return;
+    var ip = cell.getAttribute("data-cip") || cell.textContent.trim();
+    api("GET", "/api/v1/admin/ipwhitelist/client-config?ip=" + encodeURIComponent(ip))
+      .then(function(data) {
+        $("#client-config-title").textContent = "客户端配置 - " + ip;
+        $("#client-config-value").textContent = data.config || "";
+        $("#client-config-modal").classList.add("open");
+      })
+      .catch(function(err) { toast(err.message, "error"); });
+  });
+  $("#client-config-close").addEventListener("click", function() {
+    $("#client-config-modal").classList.remove("open");
+  });
+  $("#client-config-modal").addEventListener("click", function(e) {
+    if (e.target === this) this.classList.remove("open");
+  });
+  $("#client-config-copy").addEventListener("click", function() {
+    var text = $("#client-config-value").textContent || "";
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(
+        function() { toast("配置已复制", "success"); },
+        function() { toast("复制失败，请手动选择复制", "error"); }
+      );
+    } else {
+      toast("复制失败，请手动选择复制", "error");
+    }
+  });
 
   document.addEventListener("click", function(e) {
     var delBtn = e.target.closest("button[data-action='delete-whitelist']");

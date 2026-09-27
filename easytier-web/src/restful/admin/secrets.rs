@@ -137,6 +137,7 @@ pub async fn handle_create_secret(
             Some(row) => {
                 let mut row: entity::ip_whitelist::ActiveModel = row.into();
                 row.hostname = Set(None);
+                row.network_secret_id = Set(Some(inserted.last_insert_id as i64));
                 row.update(state.db.orm_db()).await.map_err(|e| {
                     (
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -149,6 +150,7 @@ pub async fn handle_create_secret(
                     ip: Set(ip.to_string()),
                     comment: Set(Some("guest secret".to_string())),
                     hostname: Set(None),
+                    network_secret_id: Set(Some(inserted.last_insert_id as i64)),
                     created_by: Set(state.admin_username.clone()),
                     created_at: Set(now),
                     ..Default::default()

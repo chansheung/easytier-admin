@@ -9,6 +9,7 @@ mod m20250602_000006_agent_nodes;
 mod m20250623_000007_traffic;
 mod m20250623_000008_traffic_indexes;
 mod m20260926_000009_peer_last_seen;
+mod m20260927_000010_ip_whitelist_secret_ref;
 pub struct Migrator;
 
 #[async_trait::async_trait]
@@ -24,6 +25,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20250623_000007_traffic::Migration),
             Box::new(m20250623_000008_traffic_indexes::Migration),
             Box::new(m20260926_000009_peer_last_seen::Migration),
+            Box::new(m20260927_000010_ip_whitelist_secret_ref::Migration),
         ]
     }
 }
