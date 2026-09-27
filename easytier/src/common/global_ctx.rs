@@ -427,11 +427,22 @@ impl GlobalCtx {
     ) {
         // Always overwrite, even with empty vectors: an empty set must clear
         // previously loaded guest identities, otherwise revoking the last
-        // secret has no effect until restart.
-        *self.extra_network_identities.lock().unwrap() = identities;
-        *self.extra_secret_strings.lock().unwrap() = secrets;
-        self.extra_secrets_version
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // secret has no effect until restart. The version counter is only
+        // bumped when the secret set actually changes - the file reloads
+        // every 30s and an unconditional bump would wipe the peer->cipher
+        // cache each cycle, breaking the encrypt direction for idle peers.
+        let changed = {
+            let mut ident = self.extra_network_identities.lock().unwrap();
+            let mut sec = self.extra_secret_strings.lock().unwrap();
+            let changed = *ident != identities || *sec != secrets;
+            *ident = identities;
+            *sec = secrets;
+            changed
+        };
+        if changed {
+            self.extra_secrets_version
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     pub fn get_extra_secrets_version(&self) -> u64 {
