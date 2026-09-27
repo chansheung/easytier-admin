@@ -26,6 +26,10 @@ pub struct WhitelistEntry {
     pub hostname: Option<String>,
     pub created_by: String,
     pub created_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_seen: Option<String>,
+    #[serde(default)]
+    pub online: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -51,15 +55,32 @@ pub async fn handle_list_whitelist(
             )
         })?;
 
+    let last_seen_rows = entity::peer_last_seen::Entity::find()
+        .all(state.db.orm_db())
+        .await
+        .unwrap_or_default();
+    let last_seen_map: std::collections::HashMap<String, chrono::DateTime<chrono::FixedOffset>> =
+        last_seen_rows.into_iter().map(|r| (r.ip, r.last_seen)).collect();
+
+    // peer 上报周期 30s；一个周期内仍在报表中即视为在线，多容忍一个周期抖动
+    let now = chrono::Utc::now();
+    let online_cutoff = chrono::Duration::seconds(90);
+
     let list: Vec<WhitelistEntry> = entries
         .into_iter()
-        .map(|e| WhitelistEntry {
-            id: e.id,
-            ip: e.ip,
-            comment: e.comment,
-            hostname: if e.hostname.as_ref().map_or(true, |s| s.is_empty()) { None } else { e.hostname },
-            created_by: e.created_by,
-            created_at: e.created_at.to_rfc3339(),
+        .map(|e| {
+            let seen = last_seen_map.get(&e.ip).copied();
+            let online = seen.map_or(false, |t| now.signed_duration_since(t) < online_cutoff);
+            WhitelistEntry {
+                id: e.id,
+                ip: e.ip,
+                comment: e.comment,
+                hostname: if e.hostname.as_ref().map_or(true, |s| s.is_empty()) { None } else { e.hostname },
+                created_by: e.created_by,
+                created_at: e.created_at.to_rfc3339(),
+                last_seen: seen.map(|t| t.to_rfc3339()),
+                online,
+            }
         })
         .collect();
 

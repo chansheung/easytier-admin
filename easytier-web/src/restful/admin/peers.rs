@@ -8,7 +8,10 @@ use sha2::Sha256;
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 
+use sea_orm::{EntityTrait as _, Set};
+
 use super::AdminState;
+use crate::db::entity;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -81,6 +84,56 @@ pub async fn handle_report_peers(
 
     if state.traffic_state.is_some() {
         super::traffic::process_report(&state, &req).await;
+    }
+
+    let now = chrono::Utc::now().fixed_offset();
+    // The reporter itself is online by definition (it just made this call);
+    // a node's peer list never contains itself, so record it separately or
+    // the admin/reporter IP would always show as never-seen. The reporter
+    // string is formatted from an Ipv4Inet, i.e. may carry a "/24" suffix.
+    if let Some(reporter_ip) = req
+        .reporter
+        .as_deref()
+        .and_then(|s| s.split('/').next())
+        .filter(|s| !s.is_empty() && s.parse::<std::net::IpAddr>().is_ok())
+    {
+        let model = entity::peer_last_seen::ActiveModel {
+            ip: Set(reporter_ip.to_string()),
+            hostname: Set(None),
+            last_seen: Set(now),
+            ..Default::default()
+        };
+        let on_conflict = sea_orm::sea_query::OnConflict::column(entity::peer_last_seen::Column::Ip)
+            .update_columns([entity::peer_last_seen::Column::LastSeen])
+            .to_owned();
+        if let Err(e) = entity::peer_last_seen::Entity::insert(model)
+            .on_conflict(on_conflict)
+            .exec(state.db.orm_db())
+            .await
+        {
+            tracing::warn!("Failed to upsert reporter last_seen for {}: {:?}", reporter_ip, e);
+        }
+    }
+    for p in req.peers.iter().filter(|p| p.ip.as_deref().map_or(false, |s| !s.is_empty())) {
+        let model = entity::peer_last_seen::ActiveModel {
+            ip: Set(p.ip.clone().unwrap()),
+            hostname: Set(p.hostname.clone()),
+            last_seen: Set(now),
+            ..Default::default()
+        };
+        let on_conflict = sea_orm::sea_query::OnConflict::column(entity::peer_last_seen::Column::Ip)
+            .update_columns([
+                entity::peer_last_seen::Column::Hostname,
+                entity::peer_last_seen::Column::LastSeen,
+            ])
+            .to_owned();
+        if let Err(e) = entity::peer_last_seen::Entity::insert(model)
+            .on_conflict(on_conflict)
+            .exec(state.db.orm_db())
+            .await
+        {
+            tracing::warn!("Failed to upsert peer last_seen for {:?}: {:?}", p.ip, e);
+        }
     }
 
     if let Some(store) = state.peer_store.as_ref() {

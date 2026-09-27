@@ -554,12 +554,13 @@ tr:hover td { background: rgba(26,115,232,0.03); }
               <th>IP 地址</th>
               <th>备注</th>
               <th>主机名</th>
+              <th>上次在线</th>
               <th>创建时间</th>
               <th>操作</th>
             </tr>
           </thead>
           <tbody id="whitelist-tbody">
-            <tr class="loading-row"><td colspan="5"><div class="spinner"></div></td></tr>
+            <tr class="loading-row"><td colspan="6"><div class="spinner"></div></td></tr>
           </tbody>
         </table>
       </div>
@@ -991,18 +992,26 @@ tr:hover td { background: rgba(26,115,232,0.03); }
   // ── IP Whitelist ──────────────────
   function loadWhitelist() {
     var tbody = $("#whitelist-tbody");
-    tbody.innerHTML = '<tr class="loading-row"><td colspan="5"><div class="spinner"></div></td></tr>';
+    tbody.innerHTML = '<tr class="loading-row"><td colspan="6"><div class="spinner"></div></td></tr>';
     api("GET", "/api/v1/admin/ipwhitelist")
       .then(function(data) {
         var list = data.entries || data || [];
         if (!Array.isArray(list) || list.length === 0) {
-          tbody.innerHTML = '<tr><td colspan="5" class="empty-state">暂无白名单条目</td></tr>';
+          tbody.innerHTML = '<tr><td colspan="6" class="empty-state">暂无白名单条目</td></tr>';
           return;
         }
         list.sort(function(a, b) { return ipCompare(a.ip, b.ip); });
         var html = "";
         list.forEach(function(e) {
           var hostname = e.hostname || "";
+          var seenHtml;
+          if (e.online) {
+            seenHtml = '<span class="badge badge-green">在线</span>';
+          } else if (e.last_seen) {
+            seenHtml = '<span title="' + escapeHtml(formatTime(e.last_seen)) + '">' + timeAgo(e.last_seen) + '</span>';
+          } else {
+            seenHtml = "—";
+          }
           var actionHtml = '<button class="btn btn-sm btn-danger" data-action="delete-whitelist" data-wid="' + escapeHtml(e.id) + '">删除</button>';
           if (hostname) {
             actionHtml += ' <button class="btn btn-sm btn-success" data-action="unbind-whitelist" data-wid="' + escapeHtml(e.id) + '">解绑</button>';
@@ -1011,6 +1020,7 @@ tr:hover td { background: rgba(26,115,232,0.03); }
             + '<td class="mono">' + escapeHtml(e.ip) + "</td>"
             + "<td>" + escapeHtml(e.comment || "") + "</td>"
             + "<td>" + escapeHtml(hostname || "—") + "</td>"
+            + "<td>" + seenHtml + "</td>"
             + "<td>" + formatTime(e.created_at) + "</td>"
             + "<td>" + actionHtml + "</td>"
             + "</tr>"
@@ -1018,7 +1028,7 @@ tr:hover td { background: rgba(26,115,232,0.03); }
         tbody.innerHTML = html;
       })
       .catch(function(err) {
-      tbody.innerHTML = '<tr><td colspan="5" class="empty-state">' + escapeHtml(err.message) + '</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="6" class="empty-state">' + escapeHtml(err.message) + '</td></tr>';
       });
   }
 

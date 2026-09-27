@@ -569,11 +569,24 @@ impl GlobalCtx {
         };
         let content = match std::fs::read_to_string(&path) {
             Ok(c) => c,
-            Err(_) => return vec![],
+            // A missing file is still an observable whitelist state: record it
+            // as empty so the empty->populated transition when the file shows
+            // up counts as a change and clears stale whitelist blocks. Without
+            // this, peers that reconnect faster than the producer writes the
+            // file (e.g. container replaced while other nodes stay online)
+            // get blocked against an empty list and stay blocked: the first
+            // successful load is treated as first-load-record-only.
+            Err(_) => {
+                self.note_whitelist_state(vec![]);
+                return vec![];
+            }
         };
         let entries: Vec<serde_json::Value> = match serde_json::from_str(&content) {
             Ok(e) => e,
-            Err(_) => return vec![],
+            Err(_) => {
+                self.note_whitelist_state(vec![]);
+                return vec![];
+            }
         };
         let mut entries: Vec<WhitelistEntry> = entries
             .iter()
@@ -584,28 +597,28 @@ impl GlobalCtx {
             })
             .collect();
         entries.sort_by(|a, b| a.ip.cmp(&b.ip));
+        self.note_whitelist_state(entries.clone());
+        entries
+    }
 
+    fn note_whitelist_state(&self, entries: Vec<WhitelistEntry>) {
         // A changed whitelist invalidates previous whitelist-based blocks:
         // without this, a peer blocked while its IP was not yet whitelisted
         // can never reconnect (no route -> the scan loop never re-evaluates
         // it), so whitelisting its IP later has no effect until a core
         // restart. Clearing lets the peer reconnect and be re-evaluated;
         // still-invalid peers get re-blocked within one evaluation cycle.
-        {
-            let mut last = self.last_whitelist.lock().unwrap();
-            match last.as_ref() {
-                // first load after startup: just record, do not touch the
-                // blocked set (it may hold quota bans restored from disk)
-                None => *last = Some(entries.clone()),
-                Some(prev) if *prev != entries => {
-                    self.blocked_peers.clear();
-                    *last = Some(entries.clone());
-                }
-                _ => {}
+        let mut last = self.last_whitelist.lock().unwrap();
+        match last.as_ref() {
+            // first load after startup: just record, do not touch the
+            // blocked set (it may hold quota bans restored from disk)
+            None => *last = Some(entries),
+            Some(prev) if *prev != entries => {
+                self.blocked_peers.clear();
+                *last = Some(entries);
             }
+            _ => {}
         }
-
-        entries
     }
 
     // These two are used by the whitelist enforcement tasks only. Blocks are
@@ -699,6 +712,39 @@ pub mod tests {
             subscriber.recv().await.unwrap(),
             GlobalCtxEvent::PeerConnRemoved(PeerConnInfo::default())
         );
+    }
+
+    #[tokio::test]
+    async fn test_whitelist_file_appearance_clears_blocks() {
+        // Reproduces the admin-container-replacement race: peers reconnect
+        // faster than the producer writes the whitelist file, get blocked
+        // against the missing file, and must be released once the file with
+        // their IP appears.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("whitelist.json");
+
+        let global_ctx = GlobalCtx::new(TomlConfigLoader::default());
+        global_ctx.set_ip_whitelist_file(file.to_str().unwrap().to_string());
+
+        // file missing: whitelist reads empty
+        assert!(global_ctx.load_ip_whitelist().is_empty());
+        global_ctx.block_peer(42);
+        assert!(global_ctx.is_peer_blocked(42));
+
+        // file appears containing the blocked peer's IP
+        std::fs::write(
+            &file,
+            r#"[{"ip":"10.99.1.42","hostname":null}]"#,
+        )
+        .unwrap();
+        let wl = global_ctx.load_ip_whitelist();
+        assert_eq!(wl.len(), 1);
+        assert!(!global_ctx.is_peer_blocked(42));
+
+        // unchanged content must not clear blocks (quota bans ride the same set)
+        global_ctx.block_peer(43);
+        let _ = global_ctx.load_ip_whitelist();
+        assert!(global_ctx.is_peer_blocked(43));
     }
 
     pub fn get_mock_global_ctx_with_network(

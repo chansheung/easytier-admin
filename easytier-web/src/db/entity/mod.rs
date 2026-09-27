@@ -16,3 +16,4 @@ pub mod ip_whitelist;
 pub mod agent_node;
 pub mod traffic_quota;
 pub mod traffic_usage;
+pub mod peer_last_seen;
