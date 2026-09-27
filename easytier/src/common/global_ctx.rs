@@ -58,7 +58,7 @@ pub enum GlobalCtxEvent {
 
 pub type EventBus = tokio::sync::broadcast::Sender<GlobalCtxEvent>;
 pub type EventBusSubscriber = tokio::sync::broadcast::Receiver<GlobalCtxEvent>;
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WhitelistEntry {
     pub ip: String,
     pub hostname: Option<String>,
@@ -115,6 +115,10 @@ pub struct GlobalCtx {
     extra_secrets_file: Mutex<Option<String>>,
 
     ip_whitelist_file: Mutex<Option<String>>,
+
+    // last whitelist content seen by load_ip_whitelist, used to detect
+    // whitelist changes and invalidate stale whitelist-based blocks
+    last_whitelist: Mutex<Option<Vec<WhitelistEntry>>>,
     ip_hostname_auto_file: Mutex<Option<String>>,
     blocked_peers_file: Mutex<Option<String>>,
     blocked_peers: DashSet<PeerId>,
@@ -210,6 +214,7 @@ impl GlobalCtx {
             extra_secrets_version: AtomicU64::new(0),
             extra_secrets_file: Mutex::new(None),
             ip_whitelist_file: Mutex::new(None),
+            last_whitelist: Mutex::new(None),
             ip_hostname_auto_file: Mutex::new(None),
             blocked_peers_file: Mutex::new(None),
             blocked_peers: DashSet::new(),
@@ -570,24 +575,50 @@ impl GlobalCtx {
             Ok(e) => e,
             Err(_) => return vec![],
         };
-        entries
+        let mut entries: Vec<WhitelistEntry> = entries
             .iter()
             .filter_map(|e| {
                 let ip = e.get("ip")?.as_str()?.to_string();
                 let hostname = e.get("hostname").and_then(|v| v.as_str()).map(|s| s.to_string());
                 Some(WhitelistEntry { ip, hostname })
             })
-            .collect()
+            .collect();
+        entries.sort_by(|a, b| a.ip.cmp(&b.ip));
+
+        // A changed whitelist invalidates previous whitelist-based blocks:
+        // without this, a peer blocked while its IP was not yet whitelisted
+        // can never reconnect (no route -> the scan loop never re-evaluates
+        // it), so whitelisting its IP later has no effect until a core
+        // restart. Clearing lets the peer reconnect and be re-evaluated;
+        // still-invalid peers get re-blocked within one evaluation cycle.
+        {
+            let mut last = self.last_whitelist.lock().unwrap();
+            match last.as_ref() {
+                // first load after startup: just record, do not touch the
+                // blocked set (it may hold quota bans restored from disk)
+                None => *last = Some(entries.clone()),
+                Some(prev) if *prev != entries => {
+                    self.blocked_peers.clear();
+                    *last = Some(entries.clone());
+                }
+                _ => {}
+            }
+        }
+
+        entries
     }
 
+    // These two are used by the whitelist enforcement tasks only. Blocks are
+    // deliberately in-memory: persisting them into BLOCKED_PEERS_FILE (the
+    // quota-ban file) would resurrect stale whitelist blocks after restart
+    // with no whitelist change to clear them, recreating the reconnect
+    // deadlock. Quota bans own the file; the whitelist owns the runtime set.
     pub fn block_peer(&self, peer_id: PeerId) {
         self.blocked_peers.insert(peer_id);
-        self.save_blocked_peers();
     }
 
     pub fn unblock_peer(&self, peer_id: PeerId) {
         self.blocked_peers.remove(&peer_id);
-        self.save_blocked_peers();
     }
 
     pub fn is_peer_blocked(&self, peer_id: PeerId) -> bool {
