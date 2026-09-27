@@ -83,6 +83,8 @@ docker run -d \
   --privileged \
   --name "${CONTAINER_NAME}" \
   --network host \
+  --log-opt max-size=1g \
+  --log-opt max-file=3 \
   -v "$(pwd)/core.toml:/etc/easytier/core.toml" \
   -v "$(pwd)/data:/data" \
   -e "ET_ADMIN_PASSWORD=${ET_ADMIN_PASSWORD}" \

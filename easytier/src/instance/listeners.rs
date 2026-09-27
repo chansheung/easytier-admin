@@ -237,15 +237,29 @@ impl<H: TunnelHandlerForListener + Send + Sync + 'static + Debug> ListenerManage
                         tracing::error!("peer manager is gone, cannot handle tunnel");
                         return;
                     };
-                    let server_ret = peer_manager.handle_tunnel(ret).await;
-                    if let Err(e) = &server_ret {
+                let server_ret = peer_manager.handle_tunnel(ret).await;
+                if let Err(e) = &server_ret {
+                    // Misconfigured or hostile clients retry every second and
+                    // would otherwise flood the log with identical errors
+                    // (e.g. "peer is blocked by IP whitelist"). Emit the first
+                    // occurrence immediately, then at most one line per minute
+                    // per distinct error, annotated with the suppressed count.
+                    let (emit, suppressed) =
+                        should_log_conn_error(&e.to_string());
+                    if emit {
+                        let note = if suppressed > 0 {
+                            format!(" (suppressed {} repeats in last 60s)", suppressed)
+                        } else {
+                            String::new()
+                        };
                         global_ctx.issue_event(GlobalCtxEvent::ConnectionError(
                             tunnel_info.local_addr.unwrap_or_default().to_string(),
                             tunnel_info.remote_addr.unwrap_or_default().to_string(),
-                            e.to_string(),
+                            format!("{}{}", e, note),
                         ));
-                        tracing::error!(error = ?e, "handle conn error");
+                        tracing::error!(error = ?e, suppressed, "handle conn error");
                     }
+                }
                 });
             }
         }
@@ -394,5 +408,35 @@ mod tests {
 
         assert!(counter.load(Ordering::Relaxed) >= 2);
         assert!(drop_counter.load(Ordering::Relaxed) >= 1);
+    }
+}
+
+/// Rate limiter for repeated connection errors: returns (should_emit,
+/// suppressed_count_since_last_emit). Keyed by error text only, so all
+/// sources of the same error share one bucket and the map stays bounded.
+fn should_log_conn_error(err: &str) -> (bool, u32) {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    static LAST: OnceLock<Mutex<HashMap<String, (u64, u32)>>> = OnceLock::new();
+    let map = LAST.get_or_init(|| Mutex::new(HashMap::new()));
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+
+    let mut m = map.lock().unwrap();
+    if m.len() > 4096 {
+        m.clear();
+    }
+    let entry = m.entry(err.to_string()).or_insert((0, 0));
+    if now.saturating_sub(entry.0) >= 60_000 {
+        let suppressed = entry.1;
+        *entry = (now, 0);
+        (true, suppressed)
+    } else {
+        entry.1 += 1;
+        (false, 0)
     }
 }
