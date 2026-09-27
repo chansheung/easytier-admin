@@ -48,8 +48,8 @@ while true; do
     sqlite3 "$DB_PATH" \
         "SELECT json_group_array(json_object('secret', secret))
          FROM network_secrets
-         WHERE is_active = 1 
-           AND (expires_at IS NULL OR expires_at > datetime('now'))" \
+         WHERE is_active = 1
+           AND (expires_at IS NULL OR julianday(expires_at) > julianday('now'))" \
         2>/dev/null > "$SECRETS_FILE" || true
 
     # Process auto-hostname bindings from core
