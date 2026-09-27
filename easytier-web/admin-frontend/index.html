@@ -535,6 +535,9 @@ tr:hover td { background: rgba(26,115,232,0.03); }
     <div class="sidebar-item" data-tab="traffic">
       <span class="icon">📊</span> 流量配额
     </div>
+    <div class="sidebar-item" data-tab="secrets">
+      <span class="icon">🔑</span> 临时访客密钥
+    </div>
   </aside>
 
   <main class="main-content">
@@ -628,6 +631,31 @@ tr:hover td { background: rgba(26,115,232,0.03); }
         </table>
       </div>
     </div>
+
+    <!-- Guest Secrets Tab -->
+    <div class="tab-panel" id="tab-secrets">
+      <div class="panel-header">
+        <h2>临时访客密钥</h2>
+        <button class="btn btn-sm btn-primary" id="create-secret-btn">＋ 签发密钥</button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>名称</th>
+              <th>密钥</th>
+              <th>过期时间</th>
+              <th>状态</th>
+              <th>创建者</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="secrets-tbody">
+            <tr class="loading-row"><td colspan="6"><div class="spinner"></div></td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
   </main>
 </div>
 
@@ -682,6 +710,54 @@ tr:hover td { background: rgba(26,115,232,0.03); }
     <div class="modal-actions">
       <button class="btn" id="traffic-quota-cancel">取消</button>
       <button class="btn btn-primary" id="traffic-quota-submit">确定</button>
+    </div>
+  </div>
+</div>
+
+<!-- ═══════ Create Guest Secret Modal ═══════ -->
+<div class="modal-overlay" id="secret-modal">
+  <div class="modal">
+    <h3>签发临时访客密钥</h3>
+    <div class="form-group">
+      <label>名称</label>
+      <input type="text" id="secret-name" placeholder="如：张三-手机">
+    </div>
+    <div class="form-group">
+      <label>访客虚拟 IP（可选，自动加入白名单）</label>
+      <input type="text" id="secret-ip" placeholder="如 10.0.210.203">
+    </div>
+    <div class="form-group">
+      <label>有效时长（小时，留空长期有效）</label>
+      <input type="number" id="secret-hours" placeholder="24" min="1">
+    </div>
+    <div class="modal-actions">
+      <button class="btn" id="secret-cancel">取消</button>
+      <button class="btn btn-primary" id="secret-submit">签发</button>
+    </div>
+  </div>
+</div>
+
+<!-- ═══════ Issued Secret Result Modal ═══════ -->
+<div class="modal-overlay" id="secret-issued-modal">
+  <div class="modal">
+    <h3>密钥已签发</h3>
+    <div class="form-group">
+      <label>访客密钥（点击复制）</label>
+      <div style="display:flex;gap:8px;align-items:center">
+        <code id="secret-issued-value" class="mono" style="flex:1;padding:8px;background:var(--bg-tertiary);border-radius:var(--radius);word-break:break-all;cursor:pointer"></code>
+      </div>
+    </div>
+    <div class="form-group">
+      <label>使用方法</label>
+      <div style="font-size:13px;color:var(--text-secondary);line-height:1.7">
+        在访客的官方 EasyTier 客户端中：开启「私有模式」，填入与本网络相同的
+        <b>网络名称</b>、此<b>密钥</b>，节点地址填 <b>admin 公网地址</b>。
+        密钥到期或吊销后，访客连接会在一分钟内自动断开，期间访客只能访问
+        admin 和 agent，无法访问其它成员设备。
+      </div>
+    </div>
+    <div class="modal-actions">
+      <button class="btn btn-primary" id="secret-issued-close">完成</button>
     </div>
   </div>
 </div>
@@ -863,6 +939,7 @@ tr:hover td { background: rgba(26,115,232,0.03); }
       if (tab === "devices") loadDevices();
       else if (tab === "ipwhitelist") loadWhitelist();
       else if (tab === "traffic") { loadTrafficQuotas(); loadTrafficUsage(); }
+      else if (tab === "secrets") loadSecrets();
     });
   });
 
@@ -1131,6 +1208,119 @@ tr:hover td { background: rgba(26,115,232,0.03); }
           loadTrafficQuotas();
         })
         .catch(function(err) { toast(err.message, "error"); delBtn.disabled = false; });
+    }
+  });
+
+  // ── Guest Secrets ─────────────────
+  function secretStatusBadge(s) {
+    if (!s.is_active) return statusBadge("revoked");
+    if (s.expires_at && !isNaN(new Date(s.expires_at).getTime())
+        && new Date(s.expires_at).getTime() < Date.now()) {
+      return statusBadge("expired");
+    }
+    return statusBadge("valid");
+  }
+
+  function loadSecrets() {
+    var tbody = $("#secrets-tbody");
+    tbody.innerHTML = '<tr class="loading-row"><td colspan="6"><div class="spinner"></div></td></tr>';
+    api("GET", "/api/v1/admin/secrets")
+      .then(function(data) {
+        var list = data.secrets || [];
+        if (!Array.isArray(list) || list.length === 0) {
+          tbody.innerHTML = '<tr><td colspan="6" class="empty-state">暂未签发任何访客密钥</td></tr>';
+          return;
+        }
+        var html = "";
+        list.forEach(function(s) {
+          html += "<tr>"
+            + "<td>" + escapeHtml(s.name) + "</td>"
+            + '<td class="mono">' + escapeHtml(s.secret) + "</td>"
+            + "<td>" + (s.expires_at ? formatTime(s.expires_at) : "长期") + "</td>"
+            + "<td>" + secretStatusBadge(s) + "</td>"
+            + "<td>" + escapeHtml(s.created_by) + "</td>"
+            + '<td><button class="btn btn-sm btn-danger" data-action="revoke-secret" data-sid="' + s.id + '">吊销</button></td>'
+            + "</tr>";
+        });
+        tbody.innerHTML = html;
+      })
+      .catch(function(err) {
+        tbody.innerHTML = '<tr><td colspan="6" class="empty-state">' + escapeHtml(err.message) + '</td></tr>';
+      });
+  }
+
+  $("#create-secret-btn").addEventListener("click", function() {
+    $("#secret-name").value = "";
+    $("#secret-ip").value = "";
+    $("#secret-hours").value = "";
+    $("#secret-modal").classList.add("open");
+    $("#secret-name").focus();
+  });
+
+  $("#secret-cancel").addEventListener("click", function() {
+    $("#secret-modal").classList.remove("open");
+  });
+
+  $("#secret-modal").addEventListener("click", function(e) {
+    if (e.target === this) this.classList.remove("open");
+  });
+
+  $("#secret-submit").addEventListener("click", function() {
+    var name = $("#secret-name").value.trim();
+    if (!name) { toast("请输入名称", "error"); $("#secret-name").focus(); return; }
+    var ip = $("#secret-ip").value.trim();
+    var hoursRaw = $("#secret-hours").value.trim();
+    var hours = hoursRaw === "" ? -1 : parseInt(hoursRaw, 10);
+    if (hoursRaw !== "" && (isNaN(hours) || hours < 1)) {
+      toast("有效时长需为正整数小时", "error"); $("#secret-hours").focus(); return;
+    }
+    var btn = this;
+    btn.disabled = true;
+    api("POST", "/api/v1/admin/secrets/create", {
+      name: name, virtual_ip: ip || null, max_use_hours: hours
+    })
+      .then(function(created) {
+        $("#secret-modal").classList.remove("open");
+        $("#secret-issued-value").textContent = created.secret || "";
+        $("#secret-issued-modal").classList.add("open");
+        loadSecrets();
+      })
+      .catch(function(err) { toast(err.message, "error"); })
+      .finally(function() { btn.disabled = false; });
+  });
+
+  $("#secret-issued-value").addEventListener("click", function() {
+    var text = this.textContent || "";
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(
+        function() { toast("密钥已复制", "success"); },
+        function() { toast("复制失败，请手动选择复制", "error"); }
+      );
+    } else {
+      toast("复制失败，请手动选择复制", "error");
+    }
+  });
+
+  $("#secret-issued-close").addEventListener("click", function() {
+    $("#secret-issued-modal").classList.remove("open");
+  });
+
+  $("#secret-issued-modal").addEventListener("click", function(e) {
+    if (e.target === this) this.classList.remove("open");
+  });
+
+  document.addEventListener("click", function(e) {
+    var revokeBtn = e.target.closest("button[data-action='revoke-secret']");
+    if (revokeBtn) {
+      var sid = revokeBtn.getAttribute("data-sid");
+      if (!confirm("确定要吊销此访客密钥吗？对应访客将在一分钟内被断开。")) return;
+      revokeBtn.disabled = true;
+      api("POST", "/api/v1/admin/secrets/delete", { id: parseInt(sid, 10) })
+        .then(function() {
+          toast("密钥已吊销，在线访客将被断开", "success");
+          loadSecrets();
+        })
+        .catch(function(err) { toast(err.message, "error"); revokeBtn.disabled = false; });
     }
   });
 
