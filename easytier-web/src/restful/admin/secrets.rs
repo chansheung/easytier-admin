@@ -6,7 +6,7 @@ use axum::{
 use chrono::{Duration, Utc};
 use ring::rand::{SecureRandom, SystemRandom};
 use sea_orm::{
-    ActiveModelTrait as _, ColumnTrait, EntityTrait, QueryFilter, Set,
+    ActiveModelTrait as _, ColumnTrait, ConnectionTrait as _, EntityTrait, QueryFilter, Set,
 };
 use serde::{Deserialize, Serialize};
 
@@ -175,6 +175,37 @@ pub async fn handle_create_secret(
         expires_at: Some(expires_at.to_rfc3339()),
         created_at: now.to_rfc3339(),
     }))
+}
+
+#[derive(Debug, Serialize)]
+pub struct CleanExpiredResponse {
+    pub ok: bool,
+    pub deleted: u64,
+}
+
+pub async fn handle_clean_expired_secrets(
+    Extension(state): Extension<AdminState>,
+) -> Result<Json<CleanExpiredResponse>, (StatusCode, Json<serde_json::Value>)> {
+    // julianday() accepts both the RFC3339 ('T') timestamps written by the API
+    // and the SQLite (' ') timestamps inserted manually, unlike a plain string
+    // comparison (same trap as the entrypoint expiry filter).
+    let stmt = sea_orm::Statement::from_string(
+        state.db.orm_db().get_database_backend(),
+        "DELETE FROM network_secrets WHERE expires_at IS NOT NULL AND julianday(expires_at) <= julianday('now')".to_owned(),
+    );
+    let result = state.db.orm_db().execute(stmt).await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": format!("DB error: {:?}", e)})),
+        )
+    })?;
+    let deleted = result.rows_affected();
+    tracing::info!(
+        "Admin {} cleaned {} expired network secrets",
+        state.admin_username,
+        deleted
+    );
+    Ok(Json(CleanExpiredResponse { ok: true, deleted }))
 }
 
 pub async fn handle_delete_secret(

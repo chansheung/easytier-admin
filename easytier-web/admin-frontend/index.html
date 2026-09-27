@@ -529,9 +529,6 @@ tr:hover td { background: rgba(26,115,232,0.03); }
     <div class="sidebar-item active" data-tab="ipwhitelist">
       <span class="icon">🛡️</span> IP 白名单
     </div>
-    <div class="sidebar-item" data-tab="devices">
-      <span class="icon">💻</span> 设备
-    </div>
     <div class="sidebar-item" data-tab="traffic">
       <span class="icon">📊</span> 流量配额
     </div>
@@ -561,29 +558,6 @@ tr:hover td { background: rgba(26,115,232,0.03); }
           </thead>
           <tbody id="whitelist-tbody">
             <tr class="loading-row"><td colspan="6"><div class="spinner"></div></td></tr>
-          </tbody>
-        </table>
-      </div>
-    </div>
-
-    <!-- Devices Tab -->
-    <div class="tab-panel" id="tab-devices">
-      <div class="panel-header">
-        <h2>已连接设备</h2>
-        <button class="btn btn-sm" id="refresh-devices">刷新</button>
-      </div>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>机器 ID</th>
-              <th>主机名</th>
-              <th>虚拟 IP</th>
-              <th>状态</th>
-            </tr>
-          </thead>
-          <tbody id="devices-tbody">
-            <tr class="loading-row"><td colspan="4"><div class="spinner"></div></td></tr>
           </tbody>
         </table>
       </div>
@@ -637,7 +611,10 @@ tr:hover td { background: rgba(26,115,232,0.03); }
     <div class="tab-panel" id="tab-secrets">
       <div class="panel-header">
         <h2>临时访客密钥</h2>
-        <button class="btn btn-sm btn-primary" id="create-secret-btn">＋ 签发密钥</button>
+        <div>
+          <button class="btn btn-sm" id="clean-expired-secrets-btn">🧹 清理已过期</button>
+          <button class="btn btn-sm btn-primary" id="create-secret-btn">＋ 签发密钥</button>
+        </div>
       </div>
       <div class="table-wrap">
         <table>
@@ -937,57 +914,11 @@ tr:hover td { background: rgba(26,115,232,0.03); }
       $$(".tab-panel").forEach(function(p) { p.classList.remove("active"); });
       var tab = item.getAttribute("data-tab");
       $("#tab-" + tab).classList.add("active");
-      if (tab === "devices") loadDevices();
-      else if (tab === "ipwhitelist") loadWhitelist();
+      if (tab === "ipwhitelist") loadWhitelist();
       else if (tab === "traffic") { loadTrafficQuotas(); loadTrafficUsage(); }
       else if (tab === "secrets") loadSecrets();
     });
   });
-
-  // ── Devices ────────────────────────
-  function loadDevices() {
-    var tbody = $("#devices-tbody");
-    tbody.innerHTML = '<tr class="loading-row"><td colspan="4"><div class="spinner"></div></td></tr>';
-    Promise.all([
-      api("GET", "/api/v1/admin/devices").catch(function() { return {devices: []}; }),
-      api("GET", "/api/v1/admin/peers").catch(function() { return {peers: []}; })
-    ]).then(function(results) {
-      var devices = results[0].devices || [];
-      var peers = results[1].peers || [];
-      peers.forEach(function(p) {
-        devices.push({
-          machine_id: "P2P-" + p.peer_id,
-          hostname: p.hostname || "",
-          ip: p.ip || "",
-          os: "",
-          version: "",
-          last_seen: null,
-          blocked: false,
-          is_peer: true
-        });
-      });
-      devices.sort(function(a, b) { return ipCompare(a.ip, b.ip); });
-      if (!Array.isArray(devices) || devices.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="4" class="empty-state">暂无设备</td></tr>';
-        return;
-      }
-      var html = "";
-      devices.forEach(function(d) {
-        var isBlocked = d.blocked === true;
-        var statusHtml = isBlocked ? statusBadge("blocked") : statusBadge("active");
-        html += "<tr>"
-          + '<td class="mono">' + escapeHtml(d.machine_id) + '</td>'
-          + "<td>" + escapeHtml(d.hostname) + "</td>"
-          + '<td class="mono">' + escapeHtml(d.ip) + "</td>"
-          + "<td>" + statusHtml + "</td>"
-          + "</tr>";
-      });
-      tbody.innerHTML = html;
-    }).catch(function(err) {
-      tbody.innerHTML = '<tr><td colspan="4" class="empty-state">' + escapeHtml(err.message) + '</td></tr>';
-    });
-  }
-  $("#refresh-devices").addEventListener("click", loadDevices);
 
   // ── IP Whitelist ──────────────────
   function loadWhitelist() {
@@ -1258,6 +1189,20 @@ tr:hover td { background: rgba(26,115,232,0.03); }
         tbody.innerHTML = '<tr><td colspan="6" class="empty-state">' + escapeHtml(err.message) + '</td></tr>';
       });
   }
+
+  $("#clean-expired-secrets-btn").addEventListener("click", function() {
+    if (!confirm("确定删除所有已过期的密钥记录？该操作不可恢复。")) return;
+    var btn = this;
+    btn.disabled = true;
+    api("POST", "/api/v1/admin/secrets/clean_expired")
+      .then(function(data) {
+        var n = data.deleted || 0;
+        toast(n > 0 ? ("已清理 " + n + " 条过期密钥") : "没有已过期的密钥", "success");
+        loadSecrets();
+      })
+      .catch(function(err) { toast(err.message, "error"); })
+      .finally(function() { btn.disabled = false; });
+  });
 
   $("#create-secret-btn").addEventListener("click", function() {
     $("#secret-name").value = "";

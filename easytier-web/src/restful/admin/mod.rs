@@ -241,6 +241,7 @@ pub fn build_router(client_mgr: Arc<ClientManager>, db: Db) -> Router<Arc<Client
         .route("/api/v1/admin/secrets", get(secrets::handle_list_secrets))
         .route("/api/v1/admin/secrets/create", post(secrets::handle_create_secret))
         .route("/api/v1/admin/secrets/delete", post(secrets::handle_delete_secret))
+        .route("/api/v1/admin/secrets/clean_expired", post(secrets::handle_clean_expired_secrets))
         .route_layer(middleware::from_fn(auth_middleware));
 
     Router::new()
