@@ -53,7 +53,7 @@ use crate::{
 
 use super::{
     create_packet_recv_chan,
-    encrypt::{Encryptor, NullCipher},
+    encrypt::{Encryptor, MultiKeyEncryptor, NullCipher},
     foreign_network_client::ForeignNetworkClient,
     foreign_network_manager::{ForeignNetworkManager, GlobalForeignNetworkAccessor},
     peer_conn::PeerConnId,
@@ -73,7 +73,7 @@ struct RpcTransport {
     packet_recv: Mutex<UnboundedReceiver<ZCPacket>>,
     peer_rpc_tspt_sender: UnboundedSender<ZCPacket>,
 
-    encryptor: Arc<dyn Encryptor>,
+    peer_keys: Arc<MultiKeyEncryptor>,
 }
 
 #[async_trait::async_trait]
@@ -92,8 +92,8 @@ impl PeerRpcManagerTransport for RpcTransport {
             // if dst is directly connected, it's must not public server
             .unwrap_or(!peers.has_peer(dst_peer_id));
         if !is_dst_peer_public_server {
-            self.encryptor
-                .encrypt(&mut msg)
+            self.peer_keys
+                .encrypt_to(dst_peer_id, &mut msg)
                 .with_context(|| "encrypt failed")?;
         }
         // send to self and this packet will be forwarded in peer_recv loop
@@ -150,6 +150,14 @@ pub struct PeerManager {
     foreign_network_client: Arc<ForeignNetworkClient>,
 
     encryptor: Arc<dyn Encryptor + 'static>,
+    // primary cipher + one cipher per guest secret, selected per remote peer
+    peer_keys: Arc<MultiKeyEncryptor>,
+
+    // peer_id -> network identity presented at handshake. Used to
+    // re-validate connected peers when the guest secret set changes
+    // (revocation / expiry must tear down live connections).
+    conn_identities: Arc<DashMap<PeerId, NetworkIdentity>>,
+
     data_compress_algo: CompressorAlgo,
 
     exit_nodes: Vec<IpAddr>,
@@ -199,6 +207,12 @@ impl PeerManager {
             Arc::new(NullCipher)
         };
 
+        let peer_keys = Arc::new(MultiKeyEncryptor::new(
+            global_ctx.clone(),
+            global_ctx.get_flags().encryption_algorithm.clone(),
+            encryptor.clone(),
+        ));
+
         if global_ctx
             .check_network_in_whitelist(&global_ctx.get_network_name())
             .is_err()
@@ -217,7 +231,7 @@ impl PeerManager {
             foreign_peers: Mutex::new(None),
             packet_recv: Mutex::new(peer_rpc_tspt_recv),
             peer_rpc_tspt_sender,
-            encryptor: encryptor.clone(),
+            peer_keys: peer_keys.clone(),
         });
         let peer_rpc_mgr = Arc::new(PeerRpcManager::new_with_stats_manager(
             rpc_tspt.clone(),
@@ -302,6 +316,8 @@ impl PeerManager {
             foreign_network_client,
 
             encryptor,
+            peer_keys,
+            conn_identities: Arc::new(DashMap::new()),
             data_compress_algo,
 
             exit_nodes,
@@ -348,7 +364,8 @@ impl PeerManager {
     }
 
     async fn add_new_peer_conn(&self, peer_conn: PeerConn) -> Result<(), Error> {
-        if !self.global_ctx.is_valid_network_identity(&peer_conn.get_network_identity()) {
+        let identity = peer_conn.get_network_identity();
+        if !self.global_ctx.is_valid_network_identity(&identity) {
             return Err(Error::SecretKeyError(
                 "network identity not match".to_string(),
             ));
@@ -359,6 +376,10 @@ impl PeerManager {
                 "peer is blocked by IP whitelist".to_string(),
             ));
         }
+        // Remember which cipher this peer's traffic uses (guest secrets get
+        // their own key) so encrypt_to/decrypt_from hit the right one.
+        self.peer_keys.note_identity(peer_id, &identity);
+        self.conn_identities.insert(peer_id, identity);
         self.peers.add_new_peer_conn(peer_conn).await;
         Ok(())
     }
@@ -635,7 +656,7 @@ impl PeerManager {
         let pipe_line = self.peer_packet_process_pipeline.clone();
         let foreign_client = self.foreign_network_client.clone();
         let foreign_mgr = self.foreign_network_manager.clone();
-        let encryptor = self.encryptor.clone();
+        let peer_keys = self.peer_keys.clone();
         let compress_algo = self.data_compress_algo;
         let acl_filter = self.global_ctx.get_acl_filter().clone();
         let global_ctx = self.global_ctx.clone();
@@ -708,9 +729,13 @@ impl PeerManager {
                             || hdr.packet_type == PacketType::KcpSrc as u8
                             || hdr.packet_type == PacketType::KcpDst as u8
                         {
-                            let _ =
-                                Self::try_compress_and_encrypt(compress_algo, &encryptor, &mut ret)
-                                    .await;
+                            let compressor = DefaultCompressor {};
+                            if let Err(e) = compressor.compress(&mut ret, compress_algo).await {
+                                tracing::error!(?e, "compress failed");
+                            }
+                            // pick the cipher of the actual destination peer
+                            // (guest peers use their own secret-derived key)
+                            let _ = peer_keys.encrypt_to(to_peer_id, &mut ret);
                         }
 
                         compress_tx_bytes_after.add(ret.buf_len() as u64);
@@ -728,7 +753,7 @@ impl PeerManager {
                         tracing::error!(?ret, ?to_peer_id, ?from_peer_id, "forward packet error");
                     }
                 } else {
-                    if let Err(e) = encryptor.decrypt(&mut ret) {
+                    if let Err(e) = peer_keys.decrypt_from(from_peer_id, &mut ret) {
                         tracing::error!(?e, "decrypt failed");
                         continue;
                     }
@@ -1136,6 +1161,7 @@ impl PeerManager {
         (dst_peers, is_exit_node)
     }
 
+    #[allow(dead_code)]
     pub async fn try_compress_and_encrypt(
         compress_algo: CompressorAlgo,
         encryptor: &Arc<dyn Encryptor + 'static>,
@@ -1188,7 +1214,14 @@ impl PeerManager {
             .compress_tx_bytes_before
             .add(msg.buf_len() as u64);
 
-        Self::try_compress_and_encrypt(self.data_compress_algo, &self.encryptor, &mut msg).await?;
+        // compress once (key-agnostic); encryption is per-destination inside
+        // the loop below, because different peers may use different guest
+        // secret keys
+        let compressor = DefaultCompressor {};
+        compressor
+            .compress(&mut msg, self.data_compress_algo)
+            .await
+            .with_context(|| "compress failed")?;
 
         self.self_tx_counters
             .compress_tx_bytes_after
@@ -1214,6 +1247,12 @@ impl PeerManager {
                 .unwrap()
                 .to_peer_id
                 .set(*peer_id);
+
+            // pick the cipher for this destination peer (guest peers use
+            // their own secret-derived key)
+            self.peer_keys
+                .encrypt_to(*peer_id, &mut msg)
+                .with_context(|| "encrypt failed")?;
 
             self.self_tx_counters
                 .self_tx_bytes
@@ -1248,6 +1287,49 @@ impl PeerManager {
         });
     }
 
+    /// Re-validate connected peers against the current identity set every 30s.
+    /// Guest secrets have a TTL and can be revoked; without this routine a
+    /// connection accepted while the secret was valid would stay up forever.
+    /// Also prunes the per-peer cipher cache of departed peers.
+    async fn run_identity_revalidation_routine(&self) {
+        let peer_map = self.peers.clone();
+        let gctx = self.global_ctx.clone();
+        let peer_keys = self.peer_keys.clone();
+        let conn_identities = self.conn_identities.clone();
+        self.tasks.lock().await.spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                let entries: Vec<(PeerId, NetworkIdentity)> = conn_identities
+                    .iter()
+                    .map(|e| (*e.key(), e.value().clone()))
+                    .collect();
+                for (peer_id, identity) in entries {
+                    if !peer_map.has_peer(peer_id) {
+                        conn_identities.remove(&peer_id);
+                        continue;
+                    }
+                    if !gctx.is_valid_network_identity(&identity) {
+                        tracing::warn!(
+                            ?peer_id,
+                            "peer identity no longer valid (expired or revoked guest secret), closing conns"
+                        );
+                        if let Some(conns) = peer_map.list_peer_conns(peer_id).await {
+                            for c in conns {
+                                if let Ok(conn_id) = c.conn_id.parse::<PeerConnId>() {
+                                    let _ =
+                                        peer_map.close_peer_conn(peer_id, &conn_id).await;
+                                }
+                            }
+                        }
+                        conn_identities.remove(&peer_id);
+                    }
+                }
+                let pm = peer_map.clone();
+                peer_keys.prune_missing(move |pid| pm.has_peer(*pid));
+            }
+        });
+    }
+
     async fn run_foriegn_network(&self) {
         self.peer_rpc_tspt
             .foreign_peers
@@ -1269,6 +1351,7 @@ impl PeerManager {
 
         self.start_peer_recv().await;
         self.run_clean_peer_without_conn_routine().await;
+        self.run_identity_revalidation_routine().await;
 
         self.run_foriegn_network().await;
 

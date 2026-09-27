@@ -196,6 +196,24 @@ export class ApiClient {
         await this.client.post<any>('/admin/agents/delete', { id });
     }
 
+    public async list_secrets(): Promise<Array<any>> {
+        const response = await this.client.get<any, any>('/admin/secrets');
+        return response.secrets;
+    }
+
+    public async create_secret(name: string, virtual_ip: string, max_use_hours: number): Promise<any> {
+        const response = await this.client.post<any, any>('/admin/secrets/create', {
+            name,
+            virtual_ip,
+            max_use_hours,
+        });
+        return response;
+    }
+
+    public async delete_secret(id: number): Promise<undefined> {
+        await this.client.post<any>('/admin/secrets/delete', { id });
+    }
+
 
 
     public async get_network_config(machine_id: string, inst_id: string): Promise<NetworkConfig> {

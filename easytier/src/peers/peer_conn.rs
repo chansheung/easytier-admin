@@ -260,7 +260,7 @@ impl PeerConn {
         .await?
     }
 
-    async fn send_handshake(&mut self, send_secret_digest: bool) -> Result<(), Error> {
+    async fn send_handshake(&mut self, digest: Option<NetworkSecretDigest>) -> Result<(), Error> {
         let network = self.global_ctx.get_network_identity();
         let mut req = HandshakeRequest {
             magic: MAGIC,
@@ -271,14 +271,17 @@ impl PeerConn {
             ..Default::default()
         };
 
-        // only send network secret digest if the network is the same
-        if send_secret_digest {
-            req.network_secret_digrest
-                .extend_from_slice(&network.network_secret_digest.unwrap_or_default());
-        } else {
-            // fill zero
-            req.network_secret_digrest
-                .extend_from_slice(&[0u8; std::mem::size_of::<NetworkSecretDigest>()]);
+        // Only send a network secret digest when appropriate. As a client we
+        // always present our own; as a server we echo the digest the peer
+        // presented (see do_handshake_as_server), which proves "your
+        // identity is accepted here" without leaking anything.
+        match digest {
+            Some(d) => req.network_secret_digrest.extend_from_slice(&d),
+            None => {
+                // fill zero
+                req.network_secret_digrest
+                    .extend_from_slice(&[0u8; std::mem::size_of::<NetworkSecretDigest>()]);
+            }
         }
 
         let hs_req = req.encode_to_vec();
@@ -300,6 +303,20 @@ impl PeerConn {
         Ok(())
     }
 
+    /// Digest to reply with in the server-side handshake: the peer's own
+    /// presented digest if we accept its identity, zeros otherwise.
+    fn reply_digest_for_peer(&self) -> Option<NetworkSecretDigest> {
+        let peer_identity = self.get_network_identity();
+        if self
+            .global_ctx
+            .is_valid_network_identity(&peer_identity)
+        {
+            peer_identity.network_secret_digest
+        } else {
+            None
+        }
+    }
+
     #[tracing::instrument(skip(handshake_recved))]
     pub async fn do_handshake_as_server_ext<Fn>(
         &mut self,
@@ -316,8 +333,13 @@ impl PeerConn {
         self.info = Some(rsp);
         self.is_client = Some(false);
 
-        let send_digest = self.get_network_identity() == self.global_ctx.get_network_identity();
-        self.send_handshake(send_digest).await?;
+        // Echo the peer's presented digest when its identity is accepted
+        // (main secret or one of the guest secrets). Official clients verify
+        // the reply against their own identity, so echoing is the only way a
+        // guest with its own secret can accept us. Invalid identities still
+        // get the zero digest and will be rejected downstream.
+        let reply_digest = self.reply_digest_for_peer();
+        self.send_handshake(reply_digest).await?;
 
         if self.get_peer_id() == self.my_peer_id {
             Err(Error::WaitRespError("peer id conflict".to_owned()))
@@ -333,8 +355,9 @@ impl PeerConn {
         self.info = Some(rsp);
         self.is_client = Some(false);
 
-        let send_digest = self.get_network_identity() == self.global_ctx.get_network_identity();
-        self.send_handshake(send_digest).await?;
+        // Same echo rule as do_handshake_as_server_ext.
+        let reply_digest = self.reply_digest_for_peer();
+        self.send_handshake(reply_digest).await?;
 
         if self.get_peer_id() == self.my_peer_id {
             Err(Error::WaitRespError(
@@ -347,7 +370,8 @@ impl PeerConn {
 
     #[tracing::instrument]
     pub async fn do_handshake_as_client(&mut self) -> Result<(), Error> {
-        self.send_handshake(true).await?;
+        self.send_handshake(self.global_ctx.get_network_identity().network_secret_digest)
+            .await?;
         tracing::info!("waiting for handshake request from server");
         let rsp = self.wait_handshake_loop().await?;
         tracing::info!("handshake response: {:?}", rsp);

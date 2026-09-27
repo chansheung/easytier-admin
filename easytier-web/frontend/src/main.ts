@@ -15,6 +15,7 @@ import DeviceList from './components/DeviceList.vue'
 import DeviceManagement from './components/DeviceManagement.vue'
 import IpWhitelist from './components/IpWhitelist.vue'
 import Agents from './components/Agents.vue'
+import Secrets from './components/Secrets.vue'
 import DialogService from 'primevue/dialogservice';
 import ToastService from 'primevue/toastservice';
 import ConfigGenerator from './components/ConfigGenerator.vue'
@@ -64,6 +65,11 @@ const routes = [
                 path: 'agents',
                 name: 'agents',
                 component: Agents,
+            },
+            {
+                path: 'secrets',
+                name: 'secrets',
+                component: Secrets,
             },
         ]
     },

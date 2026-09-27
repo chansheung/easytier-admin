@@ -1638,6 +1638,7 @@ dependencies = [
  "once_cell",
  "password-auth",
  "rand 0.8.5",
+ "ring",
  "rust-embed",
  "rust-i18n",
  "rusttype",

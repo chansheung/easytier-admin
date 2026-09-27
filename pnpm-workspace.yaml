@@ -3,3 +3,6 @@ packages:
   - 'easytier-web/frontend-lib'
   - 'easytier-gui'
   - 'tauri-plugin-vpnservice'
+allowBuilds:
+  esbuild: true
+  vue-demi: true

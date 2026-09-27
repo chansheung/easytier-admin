@@ -253,6 +253,7 @@ web:
     change_password: 修改密码
     ipwhitelist: IP白名单
     agents: Agent节点
+    secrets: 访客密钥
 
   ipwhitelist:
     title: IP白名单
@@ -282,6 +283,27 @@ web:
     empty: 暂无agent节点
     name_placeholder: 输入Agent名称
     description_placeholder: 输入描述（可选）
+
+  secrets:
+    title: 临时访客密钥
+    add: 签发密钥
+    name: 名称
+    secret: 密钥
+    virtual_ip: 访客虚拟IP
+    max_use_hours: 有效时长(小时)
+    expires_at: 过期时间
+    is_active: 状态
+    created_by: 创建者
+    actions: 操作
+    delete: 吊销
+    empty: 暂未签发任何访客密钥
+    name_placeholder: 访客标识（如 张三-手机）
+    ip_placeholder: 访客使用的虚拟IP（可选，自动加白名单）
+    active: 有效
+    inactive: 已失效
+    issued: 密钥已签发
+    issued_hint: 把密钥发给访客，在官方客户端"网络名称/网络密钥"中填入本网络名称与该密钥，节点地址填 admin 公网地址。到期或吊销后自动断开。
+    copy: 复制
 
   device:
     list: 设备列表

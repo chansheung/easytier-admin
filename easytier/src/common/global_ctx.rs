@@ -14,6 +14,7 @@ use crate::proto::cli::PeerConnInfo;
 use crate::proto::common::{PeerFeatureFlag, PortForwardConfigPb};
 use crate::proto::peer_rpc::PeerGroupInfo;
 use crossbeam::atomic::AtomicCell;
+use std::sync::atomic::AtomicU64;
 use dashmap::DashSet;
 
 use super::{
@@ -99,6 +100,17 @@ pub struct GlobalCtx {
     acl_filter: Arc<AclFilter>,
 
     extra_network_identities: Mutex<Vec<NetworkIdentity>>,
+
+    // Raw strings of the extra secrets, parallel to extra_network_identities.
+    // Needed to derive per-guest encryption keys (the data-plane cipher is
+    // keyed by hash(secret), so a node accepting guest identities must also
+    // be able to encrypt/decrypt with each guest secret).
+    extra_secret_strings: Mutex<Vec<String>>,
+
+    // Bumped every time the extra secret set changes, so the multi-key
+    // encryptor can rebuild its per-secret ciphers and drop stale per-peer
+    // key cache entries.
+    extra_secrets_version: AtomicU64,
 
     extra_secrets_file: Mutex<Option<String>>,
 
@@ -194,6 +206,8 @@ impl GlobalCtx {
             acl_filter: Arc::new(AclFilter::new()),
 
             extra_network_identities: Mutex::new(vec![]),
+            extra_secret_strings: Mutex::new(vec![]),
+            extra_secrets_version: AtomicU64::new(0),
             extra_secrets_file: Mutex::new(None),
             ip_whitelist_file: Mutex::new(None),
             ip_hostname_auto_file: Mutex::new(None),
@@ -329,43 +343,21 @@ impl GlobalCtx {
     }
 
     pub fn get_128_key(&self) -> [u8; 16] {
-        let mut key = [0u8; 16];
         let secret = self
             .config
             .get_network_identity()
             .network_secret
             .unwrap_or_default();
-        // fill key according to network secret
-        let mut hasher = DefaultHasher::new();
-        hasher.write(secret.as_bytes());
-        key[0..8].copy_from_slice(&hasher.finish().to_be_bytes());
-        hasher.write(&key[0..8]);
-        key[8..16].copy_from_slice(&hasher.finish().to_be_bytes());
-        hasher.write(&key[0..16]);
-        key
+        derive_128_key_from_secret(&secret)
     }
 
     pub fn get_256_key(&self) -> [u8; 32] {
-        let mut key = [0u8; 32];
         let secret = self
             .config
             .get_network_identity()
             .network_secret
             .unwrap_or_default();
-        // fill key according to network secret
-        let mut hasher = DefaultHasher::new();
-        hasher.write(secret.as_bytes());
-        hasher.write(b"easytier-256bit-key"); // 添加固定盐值以区分128位和256位密钥
-
-        // 生成32字节密钥
-        for i in 0..4 {
-            let chunk_start = i * 8;
-            let chunk_end = chunk_start + 8;
-            hasher.write(&key[0..chunk_start]);
-            hasher.write(&[i as u8]); // 添加索引以确保每个8字节块都不同
-            key[chunk_start..chunk_end].copy_from_slice(&hasher.finish().to_be_bytes());
-        }
-        key
+        derive_256_key_from_secret(&secret)
     }
 
     pub fn enable_exit_node(&self) -> bool {
@@ -417,8 +409,40 @@ impl GlobalCtx {
         extra.contains(peer_identity)
     }
 
+    /// Position of an identity in the extra identities list (guest secrets).
+    /// None if it is not one of the extras.
+    pub fn index_of_extra_identity(&self, peer_identity: &NetworkIdentity) -> Option<usize> {
+        let extra = self.extra_network_identities.lock().unwrap();
+        extra.iter().position(|x| x == peer_identity)
+    }
+
     pub fn set_extra_network_identities(&self, identities: Vec<NetworkIdentity>) {
+        self.set_extra_identities_and_secrets(identities, vec![]);
+    }
+
+    fn set_extra_identities_and_secrets(
+        &self,
+        identities: Vec<NetworkIdentity>,
+        secrets: Vec<String>,
+    ) {
+        // Always overwrite, even with empty vectors: an empty set must clear
+        // previously loaded guest identities, otherwise revoking the last
+        // secret has no effect until restart.
         *self.extra_network_identities.lock().unwrap() = identities;
+        *self.extra_secret_strings.lock().unwrap() = secrets;
+        self.extra_secrets_version
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn get_extra_secrets_version(&self) -> u64 {
+        self.extra_secrets_version
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Snapshot of the raw extra secret strings (guest secrets), used to
+    /// build per-guest data-plane ciphers.
+    pub fn get_extra_secret_strings(&self) -> Vec<String> {
+        self.extra_secret_strings.lock().unwrap().clone()
     }
 
     pub fn set_extra_secrets_file(&self, path: String) {
@@ -440,16 +464,19 @@ impl GlobalCtx {
             Err(_) => return,
         };
         let primary_name = self.get_network_identity().network_name.clone();
+        let mut secret_strings: Vec<String> = Vec::with_capacity(secrets.len());
         let identities: Vec<NetworkIdentity> = secrets
             .iter()
             .filter_map(|s| {
                 let secret = s.get("secret")?.as_str()?;
+                if secret.is_empty() {
+                    return None;
+                }
+                secret_strings.push(secret.to_string());
                 Some(NetworkIdentity::new(primary_name.clone(), secret.to_string()))
             })
             .collect();
-        if !identities.is_empty() {
-            self.set_extra_network_identities(identities);
-        }
+        self.set_extra_identities_and_secrets(identities, secret_strings);
     }
 
     pub fn set_ip_whitelist_file(&self, path: String) {
@@ -649,4 +676,37 @@ pub mod tests {
     pub fn get_mock_global_ctx() -> ArcGlobalCtx {
         get_mock_global_ctx_with_network(None)
     }
+}
+
+/// Derive the 128-bit data-plane cipher key from a network secret. This must
+/// stay byte-for-byte identical to the historical get_128_key() so that nodes
+/// running different fork versions remain compatible.
+pub fn derive_128_key_from_secret(secret: &str) -> [u8; 16] {
+    let mut key = [0u8; 16];
+    let mut hasher = DefaultHasher::new();
+    hasher.write(secret.as_bytes());
+    key[0..8].copy_from_slice(&hasher.finish().to_be_bytes());
+    hasher.write(&key[0..8]);
+    key[8..16].copy_from_slice(&hasher.finish().to_be_bytes());
+    hasher.write(&key[0..16]);
+    key
+}
+
+/// Derive the 256-bit data-plane cipher key from a network secret. Same
+/// compatibility constraint as derive_128_key_from_secret.
+pub fn derive_256_key_from_secret(secret: &str) -> [u8; 32] {
+    let mut key = [0u8; 32];
+    let mut hasher = DefaultHasher::new();
+    hasher.write(secret.as_bytes());
+    hasher.write(b"easytier-256bit-key"); // 添加固定盐值以区分128位和256位密钥
+
+    // 生成32字节密钥
+    for i in 0..4 {
+        let chunk_start = i * 8;
+        let chunk_end = chunk_start + 8;
+        hasher.write(&key[0..chunk_start]);
+        hasher.write(&[i as u8]); // 添加索引以确保每个8字节块都不同
+        key[chunk_start..chunk_end].copy_from_slice(&hasher.finish().to_be_bytes());
+    }
+    key
 }

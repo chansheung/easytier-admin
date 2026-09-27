@@ -21,6 +21,8 @@ mod ipwhitelist;
 mod peers;
 mod whitelist_export;
 mod agent;
+mod agent_sync;
+mod secrets;
 mod traffic;
 
 pub const DEFAULT_ADMIN_USERNAME: &str = "admin";
@@ -236,6 +238,9 @@ pub fn build_router(client_mgr: Arc<ClientManager>, db: Db) -> Router<Arc<Client
         .route("/api/v1/admin/traffic/quotas/set", post(traffic::handle_set_quota))
         .route("/api/v1/admin/traffic/quotas/delete", post(traffic::handle_delete_quota))
         .route("/api/v1/admin/traffic/usage", get(traffic::handle_list_usage))
+        .route("/api/v1/admin/secrets", get(secrets::handle_list_secrets))
+        .route("/api/v1/admin/secrets/create", post(secrets::handle_create_secret))
+        .route("/api/v1/admin/secrets/delete", post(secrets::handle_delete_secret))
         .route_layer(middleware::from_fn(auth_middleware));
 
     Router::new()
@@ -243,6 +248,7 @@ pub fn build_router(client_mgr: Arc<ClientManager>, db: Db) -> Router<Arc<Client
         .route("/api/v1/admin/peers/report", post(peers::handle_report_peers))
         .route("/api/v1/public/whitelist.json", get(whitelist_export::handle_export_whitelist))
         .route("/api/v1/public/agents/heartbeat", post(agent::handle_agent_heartbeat))
+        .route("/api/v1/agent/secrets", post(agent_sync::handle_agent_secrets))
         .merge(protected)
         .layer(Extension(state))
 }

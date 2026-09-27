@@ -5,10 +5,22 @@ set -e
 : "${IP_WHITELIST_FILE:=/data/ip_whitelist.json}"
 : "${WHITELIST_SYNC_INTERVAL:=30}"
 : "${CORE_CONFIG:=/etc/easytier/core.toml}"
+: "${EXTRA_SECRETS_FILE:=/tmp/network_secrets.json}"
 : "${RUST_LOG:=easytier=error}"
 export RUST_LOG
 export IP_WHITELIST_FILE
 export WHITELIST_SYNC_INTERVAL
+export EXTRA_SECRETS_FILE
+
+# Guest-secrets sync (optional): SECRETS_SYNC_URL + AGENT_SYNC_SECRET let the
+# whitelist-sync daemon pull the encrypted guest secret set from the admin and
+# write EXTRA_SECRETS_FILE for the core, so agents accept guest peers.
+if [ -n "${SECRETS_SYNC_URL:-}" ]; then
+    export SECRETS_SYNC_URL
+    if [ -z "${AGENT_SYNC_SECRET:-}" ] && [ -z "${TRAFFIC_REPORT_SECRET:-}" ]; then
+        echo "[agent] WARNING: SECRETS_SYNC_URL set but no AGENT_SYNC_SECRET/TRAFFIC_REPORT_SECRET; secrets sync disabled"
+    fi
+fi
 
 # 后续 sync-daemon 会用 admin 真实白名单覆盖此默认值。
 DEFAULT_WHITELIST_IPS="${WHITELIST_DEFAULT_IPS:-}"
@@ -56,6 +68,7 @@ sleep 5
 echo "[agent] starting easytier-core..."
 if [ -f "$CORE_CONFIG" ]; then
     IP_WHITELIST_FILE="$IP_WHITELIST_FILE" \
+    EXTRA_SECRETS_FILE="$EXTRA_SECRETS_FILE" \
     easytier-core -c "$CORE_CONFIG" &
     CORE_PID=$!
 else
