@@ -68,8 +68,12 @@ for b in bindings:
         rm -f "$IP_HOSTNAME_AUTO_FILE"
     fi
 
+    # banned rows must not reach the core's whitelist file: quota-banned IPs
+    # stay parked in the DB but are excluded from enforcement until unbanned.
+    # (If this runs before the web applies the `banned` column migration, the
+    # SELECT fails and the previous file is kept, retried next cycle.)
     sqlite3 "$DB_PATH" \
-        "SELECT json_group_array(json_object('ip', ip, 'hostname', hostname)) FROM ip_whitelist" \
+        "SELECT json_group_array(json_object('ip', ip, 'hostname', hostname)) FROM ip_whitelist WHERE COALESCE(banned, 0) = 0" \
         2>/dev/null > "$IP_WHITELIST_FILE.tmp" && mv "$IP_WHITELIST_FILE.tmp" "$IP_WHITELIST_FILE" || true
     sleep 30
 done &

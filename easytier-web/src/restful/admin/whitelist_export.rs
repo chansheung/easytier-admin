@@ -30,6 +30,7 @@ pub async fn handle_export_whitelist(
 
     let entries: Vec<PublicWhitelistEntry> = rows
         .into_iter()
+        .filter(|r| !r.banned)
         .map(|r| {
             let hostname = r.hostname.filter(|s| !s.is_empty());
             PublicWhitelistEntry { ip: r.ip, hostname }

@@ -220,6 +220,8 @@ pub fn build_router(client_mgr: Arc<ClientManager>, db: Db) -> Router<Arc<Client
         traffic_report_secret: std::env::var("TRAFFIC_REPORT_SECRET").ok(),
     };
 
+    traffic::spawn_auto_unban(state.db.clone());
+
     let protected = Router::new()
         .route("/api/v1/admin/dashboard", get(handle_dashboard))
         .route("/api/v1/admin/check", get(handle_check))
@@ -238,6 +240,8 @@ pub fn build_router(client_mgr: Arc<ClientManager>, db: Db) -> Router<Arc<Client
         .route("/api/v1/admin/traffic/quotas/set", post(traffic::handle_set_quota))
         .route("/api/v1/admin/traffic/quotas/delete", post(traffic::handle_delete_quota))
         .route("/api/v1/admin/traffic/usage", get(traffic::handle_list_usage))
+        .route("/api/v1/admin/ipwhitelist/unban", post(traffic::handle_manual_unban))
+        .route("/api/v1/admin/audit", get(traffic::handle_list_audit))
         .route("/api/v1/admin/secrets", get(secrets::handle_list_secrets))
         .route("/api/v1/admin/secrets/create", post(secrets::handle_create_secret))
         .route("/api/v1/admin/secrets/delete", post(secrets::handle_delete_secret))

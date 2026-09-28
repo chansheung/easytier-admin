@@ -30,6 +30,10 @@ pub struct WhitelistEntry {
     pub last_seen: Option<String>,
     #[serde(default)]
     pub online: bool,
+    #[serde(default)]
+    pub banned: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub banned_at: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -90,6 +94,13 @@ pub async fn handle_client_config(
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"error": "ip not in whitelist"})),
         ))?;
+
+    if row.banned {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "该 IP 因流量超限处于封禁状态，解禁后才能生成配置"})),
+        ));
+    }
 
     let core_path =
         std::env::var("CORE_CONFIG").unwrap_or_else(|_| "/etc/easytier/core.toml".to_string());
@@ -292,6 +303,8 @@ pub async fn handle_list_whitelist(
                 created_at: e.created_at.to_rfc3339(),
                 last_seen: seen.map(|t| t.to_rfc3339()),
                 online,
+                banned: e.banned,
+                banned_at: e.banned_at.map(|t| t.to_rfc3339()),
             }
         })
         .collect();

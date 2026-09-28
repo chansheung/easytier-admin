@@ -544,6 +544,9 @@ tr:hover td { background: rgba(26,115,232,0.03); }
     <div class="sidebar-item" data-tab="secrets">
       <span class="icon">🔑</span> 临时访客密钥
     </div>
+    <div class="sidebar-item" data-tab="audit">
+      <span class="icon">📜</span> 审计日志
+    </div>
   </aside>
 
   <main class="main-content">
@@ -639,6 +642,30 @@ tr:hover td { background: rgba(26,115,232,0.03); }
           </thead>
           <tbody id="secrets-tbody">
             <tr class="loading-row"><td colspan="6"><div class="spinner"></div></td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- Audit Tab -->
+    <div class="tab-panel" id="tab-audit">
+      <div class="panel-header">
+        <h2>审计日志</h2>
+        <button class="btn btn-sm" id="refresh-audit">🔄 刷新</button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>时间</th>
+              <th>事件</th>
+              <th>IP</th>
+              <th>操作者</th>
+              <th>详情</th>
+            </tr>
+          </thead>
+          <tbody id="audit-tbody">
+            <tr class="loading-row"><td colspan="5"><div class="spinner"></div></td></tr>
           </tbody>
         </table>
       </div>
@@ -941,6 +968,7 @@ tr:hover td { background: rgba(26,115,232,0.03); }
       if (tab === "ipwhitelist") loadWhitelist();
       else if (tab === "traffic") { loadTrafficQuotas(); loadTrafficUsage(); }
       else if (tab === "secrets") loadSecrets();
+      else if (tab === "audit") loadAudit();
     });
   });
 
@@ -967,12 +995,19 @@ tr:hover td { background: rgba(26,115,232,0.03); }
           } else {
             seenHtml = "—";
           }
-          var actionHtml = '<button class="btn btn-sm btn-danger" data-action="delete-whitelist" data-wid="' + escapeHtml(e.id) + '">删除</button>';
+          var actionHtml = "";
+          if (e.banned) {
+            actionHtml += '<button class="btn btn-sm btn-success" data-action="unban-whitelist" data-wip="' + escapeHtml(e.ip) + '">解禁</button> ';
+          }
+          actionHtml += '<button class="btn btn-sm btn-danger" data-action="delete-whitelist" data-wid="' + escapeHtml(e.id) + '">删除</button>';
           if (hostname) {
             actionHtml += ' <button class="btn btn-sm btn-success" data-action="unbind-whitelist" data-wid="' + escapeHtml(e.id) + '">解绑</button>';
           }
-          html += "<tr>"
-            + '<td class="mono ip-link" data-cip="' + escapeHtml(e.ip) + '" title="点击生成客户端配置">' + escapeHtml(e.ip) + "</td>"
+          var banBadge = e.banned
+            ? ' <span class="badge badge-red" title="封禁于 ' + escapeHtml(formatTime(e.banned_at)) + '">已封禁</span>'
+            : "";
+          html += "<tr" + (e.banned ? ' style="background:rgba(239,68,68,.08)"' : "") + ">"
+            + '<td class="mono ip-link" data-cip="' + escapeHtml(e.ip) + '" title="点击生成客户端配置">' + escapeHtml(e.ip) + banBadge + "</td>"
             + "<td>" + escapeHtml(e.comment || "") + "</td>"
             + "<td>" + escapeHtml(hostname || "—") + "</td>"
             + "<td>" + seenHtml + "</td>"
@@ -1018,7 +1053,56 @@ tr:hover td { background: rgba(26,115,232,0.03); }
     }
   });
 
+  // ── Audit log ─────────────────────
+  function auditEventBadge(ev) {
+    if (ev === "quota_ban") return '<span class="badge badge-red">封禁</span>';
+    if (ev === "quota_auto_unban") return '<span class="badge badge-green">自动解禁</span>';
+    if (ev === "quota_manual_unban") return '<span class="badge badge-blue">手动解禁</span>';
+    return '<span class="badge badge-gray">' + escapeHtml(ev) + "</span>";
+  }
+
+  function loadAudit() {
+    var tbody = $("#audit-tbody");
+    tbody.innerHTML = '<tr class="loading-row"><td colspan="5"><div class="spinner"></div></td></tr>';
+    api("GET", "/api/v1/admin/audit")
+      .then(function(data) {
+        var list = data.events || [];
+        if (!Array.isArray(list) || list.length === 0) {
+          tbody.innerHTML = '<tr><td colspan="5" class="empty-state">暂无审计记录</td></tr>';
+          return;
+        }
+        var html = "";
+        list.forEach(function(e) {
+          html += "<tr>"
+            + "<td>" + formatTime(e.created_at) + "</td>"
+            + "<td>" + auditEventBadge(e.event) + "</td>"
+            + '<td class="mono">' + escapeHtml(e.ip || "—") + "</td>"
+            + "<td>" + escapeHtml(e.actor || "系统") + "</td>"
+            + "<td>" + escapeHtml(e.detail || "") + "</td>"
+            + "</tr>";
+        });
+        tbody.innerHTML = html;
+      })
+      .catch(function(err) {
+        tbody.innerHTML = '<tr><td colspan="5" class="empty-state">' + escapeHtml(err.message) + '</td></tr>';
+      });
+  }
+  $("#refresh-audit").addEventListener("click", loadAudit);
+
   document.addEventListener("click", function(e) {
+    var unbanBtn = e.target.closest("button[data-action='unban-whitelist']");
+    if (unbanBtn) {
+      var bip = unbanBtn.getAttribute("data-wip");
+      if (!confirm("确定解禁 " + bip + " 吗？将清除封禁标记并重置其流量用量计数。")) return;
+      unbanBtn.disabled = true;
+      api("POST", "/api/v1/admin/ipwhitelist/unban", { ip: bip })
+        .then(function() {
+          toast("已解禁 " + bip + "，用量计数已重置", "success");
+          loadWhitelist();
+        })
+        .catch(function(err) { toast(err.message, "error"); unbanBtn.disabled = false; });
+      return;
+    }
     var delBtn = e.target.closest("button[data-action='delete-whitelist']");
     if (delBtn) {
       var wid = delBtn.getAttribute("data-wid");

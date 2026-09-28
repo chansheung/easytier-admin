@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Instant;
 
-use crate::db::entity::{ip_whitelist, traffic_quota, traffic_usage};
-use sea_orm::{EntityTrait, ColumnTrait, QueryFilter, ActiveModelTrait};
+use crate::db::entity::{admin_audit_log, ip_whitelist, traffic_quota, traffic_usage};
+use sea_orm::{EntityTrait, ColumnTrait, QueryFilter, QueryOrder, ActiveModelTrait};
 use sea_orm::ActiveValue::Set;
 use chrono::Local;
 
@@ -34,6 +34,26 @@ fn current_period_key(period_type: &str) -> String {
         "week" => now.format("%G-W%V").to_string(),
         "month" => now.format("%Y-%m").to_string(),
         _ => now.format("%Y-%m-%d").to_string(),
+    }
+}
+
+async fn record_audit(
+    db: &sea_orm::DatabaseConnection,
+    event: &str,
+    ip: &str,
+    actor: Option<String>,
+    detail: String,
+) {
+    let row = admin_audit_log::ActiveModel {
+        event: Set(event.to_string()),
+        ip: Set(Some(ip.to_string())),
+        actor: Set(actor),
+        detail: Set(Some(detail)),
+        created_at: Set(Local::now().fixed_offset()),
+        ..Default::default()
+    };
+    if let Err(e) = row.insert(db).await {
+        tracing::error!("Failed to write audit log ({} {}): {}", event, ip, e);
     }
 }
 
@@ -136,17 +156,161 @@ pub async fn process_report(state: &AdminState, req: &ReportPeersRequest) {
                     .unwrap_or(0);
 
                 if current >= quota.limit_bytes {
-                    match ip_whitelist::Entity::delete_many()
+                    // Mark the whitelist rows banned instead of deleting them:
+                    // the IP reservation and hostname binding survive, and the
+                    // row is simply excluded from the exported whitelist until
+                    // the period rolls over (auto) or an admin unbans it.
+                    let now = Local::now().fixed_offset();
+                    let result = ip_whitelist::Entity::update_many()
+                        .col_expr(ip_whitelist::Column::Banned, Expr::value(true))
+                        .col_expr(ip_whitelist::Column::BannedAt, Expr::value(Some(now)))
                         .filter(ip_whitelist::Column::Ip.eq(&ip))
-                        .exec(db_conn).await
-                    {
-                        Ok(r) => tracing::warn!("Blocked IP {} (quota exceeded: {} >= {}, period={}), deleted {} rows", ip, current, quota.limit_bytes, quota.period_type, r.rows_affected),
-                        Err(e) => tracing::error!("FAILED to block IP {} after quota exceeded: {}", ip, e),
+                        .filter(ip_whitelist::Column::Banned.eq(false))
+                        .exec(db_conn).await;
+                    match result {
+                        Ok(r) if r.rows_affected > 0 => {
+                            tracing::warn!("Blocked IP {} (quota exceeded: {} >= {}, period={})", ip, current, quota.limit_bytes, quota.period_type);
+                            record_audit(
+                                db_conn,
+                                "quota_ban",
+                                &ip,
+                                None,
+                                format!("用量 {} 字节 ≥ 限额 {} 字节（{}），已封禁", current, quota.limit_bytes, quota.period_type),
+                            ).await;
+                        }
+                        Ok(_) => {} // already banned, no transition to record
+                        Err(e) => tracing::error!("FAILED to ban IP {} after quota exceeded: {}", ip, e),
                     }
                 }
             }
         }
     }
+}
+
+/// Periodic sweeper: lifts a quota ban once every enabled quota for that IP is
+/// under its limit again — normally because the period rolled over (usage
+/// restarts at 0 under the new period key) or the quota was deleted/raised.
+pub fn spawn_auto_unban(db: crate::db::Db) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            if let Err(e) = auto_unban_once(db.orm_db()).await {
+                tracing::error!("auto-unban sweep failed: {}", e);
+            }
+        }
+    });
+}
+
+async fn auto_unban_once(conn: &sea_orm::DatabaseConnection) -> Result<(), sea_orm::DbErr> {
+    let banned_rows = ip_whitelist::Entity::find()
+        .filter(ip_whitelist::Column::Banned.eq(true))
+        .all(conn).await?;
+    let mut ips: Vec<String> = banned_rows.iter().map(|r| r.ip.clone()).collect();
+    ips.sort();
+    ips.dedup();
+
+    for ip in ips {
+        let quotas = traffic_quota::Entity::find()
+            .filter(traffic_quota::Column::Ip.eq(&ip))
+            .filter(traffic_quota::Column::Enabled.eq(true))
+            .all(conn).await?;
+
+        let mut still_over: Option<(i64, i64, String)> = None;
+        let mut per_quota = Vec::new();
+        for q in &quotas {
+            let pk = current_period_key(&q.period_type);
+            let used = traffic_usage::Entity::find()
+                .filter(traffic_usage::Column::Ip.eq(&ip))
+                .filter(traffic_usage::Column::PeriodType.eq(&q.period_type))
+                .filter(traffic_usage::Column::PeriodKey.eq(&pk))
+                .one(conn).await?
+                .map(|r| r.bytes)
+                .unwrap_or(0);
+            if used >= q.limit_bytes {
+                still_over = Some((used, q.limit_bytes, q.period_type.clone()));
+                break;
+            }
+            per_quota.push(format!("{} 期已用 {}/{}", q.period_type, used, q.limit_bytes));
+        }
+        if still_over.is_some() {
+            continue;
+        }
+
+        use sea_orm::sea_query::Expr;
+        let result = ip_whitelist::Entity::update_many()
+            .col_expr(ip_whitelist::Column::Banned, Expr::value(false))
+            .col_expr(ip_whitelist::Column::BannedAt, Expr::value(None::<chrono::DateTime<chrono::FixedOffset>>))
+            .filter(ip_whitelist::Column::Ip.eq(&ip))
+            .filter(ip_whitelist::Column::Banned.eq(true))
+            .exec(conn).await?;
+        if result.rows_affected > 0 {
+            let detail = if quotas.is_empty() {
+                "配额已删除，自动解禁".to_string()
+            } else {
+                format!("用量回到限额内（{}），自动解禁", per_quota.join("；"))
+            };
+            tracing::info!("Auto-unbanned IP {}", ip);
+            record_audit(conn, "quota_auto_unban", &ip, None, detail).await;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+pub struct UnbanRequest {
+    pub ip: String,
+}
+
+pub async fn handle_manual_unban(
+    Extension(state): Extension<AdminState>,
+    Json(req): Json<UnbanRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    if req.ip.parse::<std::net::IpAddr>().is_err() {
+        return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "invalid ip"}))));
+    }
+    let db_conn = state.db.orm_db();
+
+    let now_unset: Option<chrono::DateTime<chrono::FixedOffset>> = None;
+    let result = ip_whitelist::Entity::update_many()
+        .col_expr(ip_whitelist::Column::Banned, sea_orm::sea_query::Expr::value(false))
+        .col_expr(ip_whitelist::Column::BannedAt, sea_orm::sea_query::Expr::value(now_unset))
+        .filter(ip_whitelist::Column::Ip.eq(&req.ip))
+        .filter(ip_whitelist::Column::Banned.eq(true))
+        .exec(db_conn).await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))))?;
+    if result.rows_affected == 0 {
+        return Err((StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "该 IP 未处于封禁状态"}))));
+    }
+
+    // Reset the usage counters: with usage still at/above the limit the next
+    // report delta would re-ban within seconds, so "手动解禁即可继续使用"
+    // requires restarting the count for this IP.
+    traffic_usage::Entity::delete_many()
+        .filter(traffic_usage::Column::Ip.eq(&req.ip))
+        .exec(db_conn).await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))))?;
+
+    record_audit(
+        db_conn,
+        "quota_manual_unban",
+        &req.ip,
+        Some(state.admin_username.clone()),
+        "手动解禁，并重置该 IP 的流量用量计数".to_string(),
+    ).await;
+    Ok(Json(serde_json::json!({"ok": true})))
+}
+
+pub async fn handle_list_audit(
+    Extension(state): Extension<AdminState>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    use sea_orm::QuerySelect as _;
+    let db_conn = state.db.orm_db();
+    let events = admin_audit_log::Entity::find()
+        .order_by_desc(admin_audit_log::Column::Id)
+        .limit(200)
+        .all(db_conn).await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))))?;
+    Ok(Json(serde_json::json!({"events": events})))
 }
 
 #[derive(Deserialize)]
