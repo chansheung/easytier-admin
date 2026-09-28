@@ -19,7 +19,7 @@ else
 fi
 
 echo "Starting easytier-admin..."
-easytier-admin --db "$DB_PATH" --web-server-port 11211 -p tcp &
+easytier-admin --db "$DB_PATH" --web-server-port 11211 --console-log-level warn -p tcp &
 ADMIN_PID=$!
 
 if [ -f "$CORE_CONFIG" ]; then
