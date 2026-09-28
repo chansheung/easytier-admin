@@ -232,6 +232,10 @@ pub fn spawn_auto_unban(db: crate::db::Db) {
         let retention_days: i64 = std::env::var("TRAFFIC_RETENTION_DAYS")
             .ok()
             .and_then(|v| v.parse().ok())
+            .unwrap_or(180);
+        let audit_retention_days: i64 = std::env::var("AUDIT_RETENTION_DAYS")
+            .ok()
+            .and_then(|v| v.parse().ok())
             .unwrap_or(90);
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
@@ -241,11 +245,14 @@ pub fn spawn_auto_unban(db: crate::db::Db) {
             if let Err(e) = prune_usage(db.orm_db(), retention_days).await {
                 tracing::error!("traffic usage prune failed: {}", e);
             }
+            if let Err(e) = prune_audit(db.orm_db(), audit_retention_days).await {
+                tracing::error!("audit log prune failed: {}", e);
+            }
         }
     });
 }
 
-/// Drop usage rows older than the retention window (default 90 days).
+/// Drop usage rows older than the retention window (default 180 days).
 async fn prune_usage(
     conn: &sea_orm::DatabaseConnection,
     days: i64,
@@ -266,6 +273,33 @@ async fn prune_usage(
             result.rows_affected(),
             days,
             cutoff
+        );
+    }
+    Ok(())
+}
+
+/// Drop audit events older than the retention window (default 90 days).
+/// julianday() normalizes the RFC3339 timestamps (mixed 'T'/space and
+/// timezone offsets) that plain string comparison would misorder.
+async fn prune_audit(
+    conn: &sea_orm::DatabaseConnection,
+    days: i64,
+) -> Result<(), sea_orm::DbErr> {
+    use sea_orm::{ConnectionTrait, Statement};
+    let result = conn
+        .execute(Statement::from_string(
+            conn.get_database_backend(),
+            format!(
+                "DELETE FROM admin_audit_log WHERE julianday(created_at) <= julianday('now', '-{} days')",
+                days
+            ),
+        ))
+        .await?;
+    if result.rows_affected() > 0 {
+        tracing::info!(
+            "Pruned {} audit events older than {} days",
+            result.rows_affected(),
+            days
         );
     }
     Ok(())
