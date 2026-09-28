@@ -557,7 +557,7 @@ pub async fn handle_list_usage(
             "SELECT ip, SUM(bytes) AS total, MAX(period_key) AS last_key \
              FROM traffic_usage \
              WHERE period_type = 'hour' AND period_key >= '{}' AND period_key <= '{}' {} \
-             GROUP BY ip ORDER BY total DESC",
+             GROUP BY ip",
             start, end, ip_filter
         ),
     );
@@ -565,11 +565,17 @@ pub async fn handle_list_usage(
         .query_all(stmt)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))))?;
-    let rows: Vec<UsageAgg> = results
+    let mut rows: Vec<UsageAgg> = results
         .iter()
         .map(|r| UsageAgg::from_query_result(r, ""))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))))?;
+    // Ascending numeric IP order; unparseable entries sort last.
+    rows.sort_by(|a, b| {
+        let ka = a.ip.parse::<std::net::Ipv4Addr>().map(u32::from).unwrap_or(u32::MAX);
+        let kb = b.ip.parse::<std::net::Ipv4Addr>().map(u32::from).unwrap_or(u32::MAX);
+        ka.cmp(&kb).then_with(|| a.ip.cmp(&b.ip))
+    });
 
     // Attach the whitelist comment/hostname so the usage view can show whose
     // device each IP is. Duplicate whitelist rows per IP may exist; prefer a

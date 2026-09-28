@@ -814,6 +814,13 @@ tr:hover td { background: rgba(26,115,232,0.03); }
 
   var token = localStorage.getItem("admin_token");
   var username = localStorage.getItem("admin_username");
+  var netIpPrefix = ""; // virtual-subnet prefix for IP inputs, e.g. "10.99.1."
+
+  function loadNetworkInfo() {
+    api("GET", "/api/v1/admin/network-info").then(function(d) {
+      netIpPrefix = (d && d.ip_prefix) || "";
+    }).catch(function() {});
+  }
 
   function init() {
     if (token && username) {
@@ -832,6 +839,7 @@ tr:hover td { background: rgba(26,115,232,0.03); }
     $("#login-page").style.display = "none";
     $("#app-page").style.display = "block";
     $("#nav-username").textContent = username;
+    loadNetworkInfo();
     loadWhitelist();
   }
 
@@ -1141,10 +1149,11 @@ tr:hover td { background: rgba(26,115,232,0.03); }
   });
 
   $("#create-whitelist-btn").addEventListener("click", function() {
-    $("#whitelist-ip").value = "";
+    $("#whitelist-ip").value = netIpPrefix;
     $("#whitelist-comment").value = "";
     $("#whitelist-modal").classList.add("open");
     $("#whitelist-ip").focus();
+    $("#whitelist-ip").setSelectionRange(netIpPrefix.length, netIpPrefix.length);
   });
 
   $("#whitelist-cancel").addEventListener("click", function() {
@@ -1282,12 +1291,13 @@ tr:hover td { background: rgba(26,115,232,0.03); }
   $("#usage-end").addEventListener("change", loadTrafficUsage);
 
   $("#create-traffic-quota-btn").addEventListener("click", function() {
-    $("#traffic-quota-ip").value = "";
+    $("#traffic-quota-ip").value = netIpPrefix;
     $("#traffic-quota-period").value = "day";
     $("#traffic-quota-limit").value = "";
     $("#traffic-quota-unit").value = "gb";
     $("#traffic-quota-modal").classList.add("open");
     $("#traffic-quota-ip").focus();
+    $("#traffic-quota-ip").setSelectionRange(netIpPrefix.length, netIpPrefix.length);
   });
 
   $("#traffic-quota-cancel").addEventListener("click", function() {
@@ -1392,7 +1402,7 @@ tr:hover td { background: rgba(26,115,232,0.03); }
 
   $("#create-secret-btn").addEventListener("click", function() {
     $("#secret-name").value = "";
-    $("#secret-ip").value = "";
+    $("#secret-ip").value = netIpPrefix;
     $("#secret-hours").value = "";
     $("#secret-modal").classList.add("open");
     $("#secret-name").focus();

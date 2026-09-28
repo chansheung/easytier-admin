@@ -241,6 +241,7 @@ pub fn build_router(client_mgr: Arc<ClientManager>, db: Db) -> Router<Arc<Client
         .route("/api/v1/admin/traffic/quotas/delete", post(traffic::handle_delete_quota))
         .route("/api/v1/admin/traffic/usage", get(traffic::handle_list_usage))
         .route("/api/v1/admin/ipwhitelist/unban", post(traffic::handle_manual_unban))
+        .route("/api/v1/admin/network-info", get(ipwhitelist::handle_network_info))
         .route("/api/v1/admin/audit", get(traffic::handle_list_audit))
         .route("/api/v1/admin/secrets", get(secrets::handle_list_secrets))
         .route("/api/v1/admin/secrets/create", post(secrets::handle_create_secret))

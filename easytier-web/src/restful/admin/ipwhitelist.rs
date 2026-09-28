@@ -417,3 +417,93 @@ pub async fn handle_unbind_whitelist(
     tracing::info!("Admin {} unbound hostname for ip whitelist id={}", state.admin_username, req.id);
     Ok(Json(ApiOk { ok: true }))
 }
+/// Input-prefix of the virtual subnet for pre-filling IP forms, e.g. "10.99.1.".
+/// Derived from the core's `ipv4` CIDR (CORE_CONFIG, default /etc/easytier/core.toml);
+/// falls back to the most common first-three-octet group among whitelist rows.
+/// Number of pre-filled octets = whole octets covered by the prefix length
+/// (a /24 fills three, a /16 fills two), clamped to 1..=3.
+fn cidr_input_prefix(cidr: &str) -> Option<String> {
+    use std::net::Ipv4Addr;
+
+    let (ip_str, len_str) = match cidr.split_once('/') {
+        Some((ip, len)) => (ip, len),
+        None => (cidr, "24"),
+    };
+    let ip: Ipv4Addr = ip_str.trim().parse().ok()?;
+    let prefix_len: u32 = len_str.trim().parse().unwrap_or(24).min(32);
+    let mask: u32 = if prefix_len == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix_len)
+    };
+    let network = u32::from(ip) & mask;
+    let octets = network.to_be_bytes();
+    let n = (prefix_len / 8).clamp(1, 3) as usize;
+    Some(
+        octets[..n]
+            .iter()
+            .map(|o| o.to_string())
+            .collect::<Vec<_>>()
+            .join(".")
+            + ".",
+    )
+}
+
+
+pub async fn handle_network_info(
+    Extension(state): Extension<AdminState>,
+) -> Json<serde_json::Value> {
+    use sea_orm::{EntityTrait, QuerySelect as _};
+
+    // Prefer the core config: it is the source of truth for the virtual subnet.
+    let cfg_path = std::env::var("CORE_CONFIG")
+        .unwrap_or_else(|_| "/etc/easytier/core.toml".to_string());
+    if let Ok(content) = std::fs::read_to_string(&cfg_path) {
+        for line in content.lines() {
+            let l = line.trim();
+            if let Some(rest) = l.strip_prefix("ipv4") {
+                if let Some(v) = rest.trim_start().strip_prefix('=') {
+                    if let Some(prefix) = cidr_input_prefix(v.trim().trim_matches('"')) {
+                        return Json(serde_json::json!({ "ip_prefix": prefix }));
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback: infer from existing whitelist rows (majority /24 group).
+    let ips: Vec<String> = entity::ip_whitelist::Entity::find()
+        .select_only()
+        .column(entity::ip_whitelist::Column::Ip)
+        .into_tuple()
+        .all(state.db.orm_db())
+        .await
+        .unwrap_or_default();
+    let mut counts: std::collections::HashMap<String, usize> = Default::default();
+    for ip in ips.iter() {
+        let octets: Vec<&str> = ip.split('.').collect();
+        if octets.len() == 4 && octets.iter().all(|o| o.parse::<u8>().is_ok()) {
+            *counts.entry(format!("{}.", octets[..3].join("."))).or_default() += 1;
+        }
+    }
+    let prefix = counts
+        .into_iter()
+        .max_by_key(|(_, n)| *n)
+        .map(|(k, _)| k)
+        .unwrap_or_default();
+    Json(serde_json::json!({ "ip_prefix": prefix }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cidr_input_prefix;
+
+    #[test]
+    fn test_cidr_input_prefix() {
+        assert_eq!(cidr_input_prefix("10.99.1.1/24").as_deref(), Some("10.99.1."));
+        assert_eq!(cidr_input_prefix("10.0.210.1/24").as_deref(), Some("10.0.210."));
+        assert_eq!(cidr_input_prefix("172.16.5.9/16").as_deref(), Some("172.16."));
+        assert_eq!(cidr_input_prefix("10.1.2.3").as_deref(), Some("10.1.2."));
+        assert_eq!(cidr_input_prefix("garbage"), None);
+    }
+}
