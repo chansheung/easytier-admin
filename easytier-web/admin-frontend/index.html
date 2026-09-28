@@ -599,21 +599,30 @@ tr:hover td { background: rgba(26,115,232,0.03); }
       </div>
       <div class="panel-header" style="margin-top:24px">
         <h2>流量用量</h2>
-        <button class="btn btn-sm" id="refresh-traffic-usage">🔄 刷新</button>
+        <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+          <button class="btn btn-sm" data-usage-range="24">24小时</button>
+          <button class="btn btn-sm" data-usage-range="168">7天</button>
+          <button class="btn btn-sm" data-usage-range="720">30天</button>
+          <button class="btn btn-sm" data-usage-range="2160">3个月</button>
+          <span style="color:var(--text-secondary)">从</span>
+          <input type="datetime-local" id="usage-start" style="padding:5px 8px;border:1px solid var(--border-color);border-radius:var(--radius);font-size:13px;color:var(--text-primary);background:#fff">
+          <span style="color:var(--text-secondary)">到</span>
+          <input type="datetime-local" id="usage-end" style="padding:5px 8px;border:1px solid var(--border-color);border-radius:var(--radius);font-size:13px;color:var(--text-primary);background:#fff">
+          <button class="btn btn-sm" id="refresh-traffic-usage">🔄 刷新</button>
+        </div>
       </div>
       <div class="table-wrap">
         <table>
           <thead>
             <tr>
               <th>IP 地址</th>
-              <th>周期</th>
-              <th>时间窗口</th>
-              <th>已用</th>
-              <th>更新时间</th>
+              <th>备注</th>
+              <th>用量</th>
+              <th>最新活跃</th>
             </tr>
           </thead>
           <tbody id="traffic-usage-body">
-            <tr class="loading-row"><td colspan="5"><div class="spinner"></div></td></tr>
+            <tr class="loading-row"><td colspan="4"><div class="spinner"></div></td></tr>
           </tbody>
         </table>
       </div>
@@ -1206,33 +1215,71 @@ tr:hover td { background: rgba(26,115,232,0.03); }
       });
   }
 
+  function pad2(n) { return (n < 10 ? "0" : "") + n; }
+  // Date -> value for <input type="datetime-local"> (local time, minute precision)
+  function toLocalInput(d) {
+    return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate())
+      + "T" + pad2(d.getHours()) + ":" + pad2(d.getMinutes());
+  }
+  // datetime-local value or Date -> hour key 'YYYY-MM-DDTHH' used by the API
+  function toHourKey(v) {
+    var d = (v instanceof Date) ? v : new Date(v);
+    if (isNaN(d.getTime())) return null;
+    return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()) + "T" + pad2(d.getHours());
+  }
+  function formatHourKey(k) {
+    if (!k || k.length !== 13) return k || "—";
+    return k.slice(0, 4) + "/" + k.slice(5, 7) + "/" + k.slice(8, 10) + " " + k.slice(11, 13) + ":00";
+  }
+
+  function setUsageRange(hours) {
+    var end = new Date();
+    var start = new Date(end.getTime() - (hours - 1) * 3600 * 1000);
+    $("#usage-start").value = toLocalInput(start);
+    $("#usage-end").value = toLocalInput(end);
+    loadTrafficUsage();
+  }
+
   function loadTrafficUsage() {
     var tbody = $("#traffic-usage-body");
-    tbody.innerHTML = '<tr class="loading-row"><td colspan="5"><div class="spinner"></div></td></tr>';
-    api("GET", "/api/v1/admin/traffic/usage")
+    tbody.innerHTML = '<tr class="loading-row"><td colspan="4"><div class="spinner"></div></td></tr>';
+    if (!$("#usage-start").value || !$("#usage-end").value) {
+      var now0 = new Date();
+      $("#usage-start").value = toLocalInput(new Date(now0.getTime() - 23 * 3600 * 1000));
+      $("#usage-end").value = toLocalInput(now0);
+    }
+    var start = toHourKey($("#usage-start").value);
+    var end = toHourKey($("#usage-end").value);
+    if (!start || !end) { toast("时间格式不正确", "error"); return; }
+    if (start > end) { toast("开始时间不能晚于结束时间", "error"); return; }
+    api("GET", "/api/v1/admin/traffic/usage?start=" + encodeURIComponent(start) + "&end=" + encodeURIComponent(end))
       .then(function(data) {
         var usage = data.usage || [];
         if (!Array.isArray(usage) || usage.length === 0) {
-          tbody.innerHTML = '<tr><td colspan="5" class="empty-state">暂无用量数据</td></tr>';
+          tbody.innerHTML = '<tr><td colspan="4" class="empty-state">该时间窗口内暂无用量数据</td></tr>';
           return;
         }
-        usage.sort(function(a, b) { return ipCompare(a.ip, b.ip); });
         var html = "";
         usage.forEach(function(u) {
+          var label = u.comment || u.hostname || "—";
           html += "<tr>"
             + '<td class="mono">' + escapeHtml(u.ip) + "</td>"
-            + "<td>" + (PERIOD_LABELS[u.period_type] || escapeHtml(u.period_type)) + "</td>"
-            + '<td class="mono">' + escapeHtml(u.period_key) + "</td>"
+            + "<td>" + escapeHtml(label) + "</td>"
             + "<td>" + formatBytes(u.bytes) + "</td>"
-            + "<td>" + formatTime(u.updated_at) + "</td>"
+            + "<td>" + formatHourKey(u.last_key) + "</td>"
             + "</tr>";
         });
         tbody.innerHTML = html;
       })
       .catch(function(err) {
-        tbody.innerHTML = '<tr><td colspan="5" class="empty-state">' + escapeHtml(err.message) + '</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="4" class="empty-state">' + escapeHtml(err.message) + '</td></tr>';
       });
   }
+  $$("button[data-usage-range]").forEach(function(btn) {
+    btn.addEventListener("click", function() { setUsageRange(parseInt(btn.getAttribute("data-usage-range"), 10)); });
+  });
+  $("#usage-start").addEventListener("change", loadTrafficUsage);
+  $("#usage-end").addEventListener("change", loadTrafficUsage);
 
   $("#create-traffic-quota-btn").addEventListener("click", function() {
     $("#traffic-quota-ip").value = "";

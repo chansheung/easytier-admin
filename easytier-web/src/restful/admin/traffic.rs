@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use crate::db::entity::{admin_audit_log, ip_whitelist, traffic_quota, traffic_usage};
 use sea_orm::{EntityTrait, ColumnTrait, QueryFilter, QueryOrder, ActiveModelTrait};
+use sea_orm::sea_query::Expr;
 use sea_orm::ActiveValue::Set;
 use chrono::Local;
 
@@ -34,6 +35,76 @@ fn current_period_key(period_type: &str) -> String {
         "week" => now.format("%G-W%V").to_string(),
         "month" => now.format("%Y-%m").to_string(),
         _ => now.format("%Y-%m-%d").to_string(),
+    }
+}
+
+/// Inclusive hourly-key window covering the current period. Hour keys are
+/// 'YYYY-MM-DDTHH' and sort lexicographically, so plain string range
+/// filters on period_key are correct.
+fn period_window(period_type: &str) -> (String, String) {
+    use chrono::Datelike as _;
+    let now = Local::now();
+    let now_key = now.format("%Y-%m-%dT%H").to_string();
+    let start_key = match period_type {
+        "hour" => now_key.clone(),
+        "week" => {
+            let d = now.date_naive();
+            let monday = d - chrono::Duration::days(d.weekday().num_days_from_monday() as i64);
+            monday.format("%Y-%m-%dT00").to_string()
+        }
+        "month" => now.format("%Y-%m-01T00").to_string(),
+        _ => now.format("%Y-%m-%dT00").to_string(), // day and unknown
+    };
+    (start_key, now_key)
+}
+
+/// Sum the hourly rows inside the current period window for one IP, i.e.
+/// that IP's usage so far in this hour/day/week/month.
+async fn sum_hourly_window(
+    conn: &sea_orm::DatabaseConnection,
+    ip: &str,
+    period_type: &str,
+) -> i64 {
+    let (start, end) = period_window(period_type);
+    traffic_usage::Entity::find()
+        .filter(traffic_usage::Column::Ip.eq(ip))
+        .filter(traffic_usage::Column::PeriodType.eq("hour"))
+        .filter(traffic_usage::Column::PeriodKey.gte(start))
+        .filter(traffic_usage::Column::PeriodKey.lte(end))
+        .all(conn)
+        .await
+        .map(|rows| rows.iter().map(|r| r.bytes).sum())
+        .unwrap_or(0)
+}
+
+/// Accumulate `delta` into the IP's current-hour row. Atomic UPSERT: bump
+/// the existing row, insert when no row matched.
+async fn upsert_hour_row(
+    conn: &sea_orm::DatabaseConnection,
+    ip: &str,
+    hour_key: &str,
+    delta: u64,
+) {
+    use sea_orm::sea_query::Expr;
+    let delta_i = delta as i64;
+    let result = traffic_usage::Entity::update_many()
+        .col_expr(traffic_usage::Column::Bytes, Expr::col(traffic_usage::Column::Bytes).add(delta_i))
+        .filter(traffic_usage::Column::Ip.eq(ip))
+        .filter(traffic_usage::Column::PeriodType.eq("hour"))
+        .filter(traffic_usage::Column::PeriodKey.eq(hour_key))
+        .exec(conn).await;
+    if result.map(|r| r.rows_affected).unwrap_or(0) == 0 {
+        let new_row = traffic_usage::ActiveModel {
+            ip: Set(ip.to_string()),
+            period_type: Set("hour".to_string()),
+            period_key: Set(hour_key.to_string()),
+            bytes: Set(delta_i),
+            updated_at: Set(Local::now().fixed_offset()),
+            ..Default::default()
+        };
+        if let Err(e) = new_row.insert(conn).await {
+            tracing::error!("Failed to insert traffic_usage for {}: {}", ip, e);
+        }
     }
 }
 
@@ -106,6 +177,12 @@ pub async fn process_report(state: &AdminState, req: &ReportPeersRequest) {
 
     let db_conn = state.db.orm_db();
     for (ip, delta) in deltas {
+        // Record the hourly series first: it is the single source of truth
+        // for both the usage view (arbitrary time windows) and quota checks
+        // (each period sums a window of hourly rows).
+        let hour_key = current_period_key("hour");
+        upsert_hour_row(db_conn, &ip, &hour_key, delta).await;
+
         let quotas = traffic_quota::Entity::find()
             .filter(traffic_quota::Column::Ip.eq(&ip))
             .filter(traffic_quota::Column::Enabled.eq(true))
@@ -113,47 +190,7 @@ pub async fn process_report(state: &AdminState, req: &ReportPeersRequest) {
 
         if let Ok(quotas) = quotas {
             for quota in quotas {
-                let pk = current_period_key(&quota.period_type);
-
-                use sea_orm::sea_query::Expr;
-
-                // Atomic UPSERT: first try to increment the existing row. If no row
-                // matched (rows_affected == 0), insert a new one. This avoids the
-                // find-then-update-or-insert race when multiple reports arrive concurrently.
-                let delta_i = delta as i64;
-                let result = traffic_usage::Entity::update_many()
-                    .col_expr(traffic_usage::Column::Bytes, Expr::col(traffic_usage::Column::Bytes).add(delta_i))
-                    .filter(traffic_usage::Column::Ip.eq(&ip))
-                    .filter(traffic_usage::Column::PeriodType.eq(&quota.period_type))
-                    .filter(traffic_usage::Column::PeriodKey.eq(&pk))
-                    .exec(db_conn).await;
-
-                let rows = result.map(|r| r.rows_affected).unwrap_or(0);
-                if rows == 0 {
-                    let new_row = traffic_usage::ActiveModel {
-                        ip: Set(ip.clone()),
-                        period_type: Set(quota.period_type.clone()),
-                        period_key: Set(pk.clone()),
-                        bytes: Set(delta_i),
-                        updated_at: Set(Local::now().fixed_offset()),
-                        ..Default::default()
-                    };
-                    if let Err(e) = new_row.insert(db_conn).await {
-                        tracing::error!("Failed to insert traffic_usage for {}: {}", ip, e);
-                    }
-                }
-
-                // Re-read current usage after the upsert to decide whether the
-                // quota has been exceeded.
-                let current = traffic_usage::Entity::find()
-                    .filter(traffic_usage::Column::Ip.eq(&ip))
-                    .filter(traffic_usage::Column::PeriodType.eq(&quota.period_type))
-                    .filter(traffic_usage::Column::PeriodKey.eq(&pk))
-                    .one(db_conn).await
-                    .ok()
-                    .flatten()
-                    .map(|r| r.bytes)
-                    .unwrap_or(0);
+                let current = sum_hourly_window(db_conn, &ip, &quota.period_type).await;
 
                 if current >= quota.limit_bytes {
                     // Mark the whitelist rows banned instead of deleting them:
@@ -192,13 +229,46 @@ pub async fn process_report(state: &AdminState, req: &ReportPeersRequest) {
 /// restarts at 0 under the new period key) or the quota was deleted/raised.
 pub fn spawn_auto_unban(db: crate::db::Db) {
     tokio::spawn(async move {
+        let retention_days: i64 = std::env::var("TRAFFIC_RETENTION_DAYS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(90);
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
             if let Err(e) = auto_unban_once(db.orm_db()).await {
                 tracing::error!("auto-unban sweep failed: {}", e);
             }
+            if let Err(e) = prune_usage(db.orm_db(), retention_days).await {
+                tracing::error!("traffic usage prune failed: {}", e);
+            }
         }
     });
+}
+
+/// Drop usage rows older than the retention window (default 90 days).
+async fn prune_usage(
+    conn: &sea_orm::DatabaseConnection,
+    days: i64,
+) -> Result<(), sea_orm::DbErr> {
+    use sea_orm::{ConnectionTrait, Statement};
+    let cutoff = (Local::now() - chrono::Duration::days(days))
+        .format("%Y-%m-%dT%H")
+        .to_string();
+    let result = conn
+        .execute(Statement::from_string(
+            conn.get_database_backend(),
+            format!("DELETE FROM traffic_usage WHERE period_key < '{}'", cutoff),
+        ))
+        .await?;
+    if result.rows_affected() > 0 {
+        tracing::info!(
+            "Pruned {} traffic_usage rows older than {} days (cutoff {})",
+            result.rows_affected(),
+            days,
+            cutoff
+        );
+    }
+    Ok(())
 }
 
 async fn auto_unban_once(conn: &sea_orm::DatabaseConnection) -> Result<(), sea_orm::DbErr> {
@@ -218,14 +288,7 @@ async fn auto_unban_once(conn: &sea_orm::DatabaseConnection) -> Result<(), sea_o
         let mut still_over: Option<(i64, i64, String)> = None;
         let mut per_quota = Vec::new();
         for q in &quotas {
-            let pk = current_period_key(&q.period_type);
-            let used = traffic_usage::Entity::find()
-                .filter(traffic_usage::Column::Ip.eq(&ip))
-                .filter(traffic_usage::Column::PeriodType.eq(&q.period_type))
-                .filter(traffic_usage::Column::PeriodKey.eq(&pk))
-                .one(conn).await?
-                .map(|r| r.bytes)
-                .unwrap_or(0);
+            let used = sum_hourly_window(conn, &ip, &q.period_type).await;
             if used >= q.limit_bytes {
                 still_over = Some((used, q.limit_bytes, q.period_type.clone()));
                 break;
@@ -326,11 +389,6 @@ pub struct DeleteQuotaRequest {
     pub id: i32,
 }
 
-#[derive(Deserialize)]
-pub struct UsageQuery {
-    pub ip: Option<String>,
-}
-
 pub async fn handle_list_quotas(
     Extension(state): Extension<AdminState>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
@@ -389,22 +447,172 @@ pub async fn handle_delete_quota(
     Ok(Json(serde_json::json!({"ok": true})))
 }
 
+#[derive(Deserialize)]
+pub struct UsageQuery {
+    pub ip: Option<String>,
+    /// hour keys 'YYYY-MM-DDTHH' (local time); defaults to last 24 hours
+    pub start: Option<String>,
+    pub end: Option<String>,
+}
+
+fn valid_hour_key(k: &str) -> bool {
+    // 'YYYY-MM-DDTHH': 10 chars of date, literal 'T', 2-digit hour. chrono's
+    // parser rejects an hour-only time component, so validate manually.
+    let b = k.as_bytes();
+    if k.len() != 13 || b[10] != b'T' || !b[11].is_ascii_digit() || !b[12].is_ascii_digit() {
+        return false;
+    }
+    let date_ok = chrono::NaiveDate::parse_from_str(&k[..10], "%Y-%m-%d").is_ok();
+    let hour: u32 = k[11..13].parse().unwrap_or(99);
+    date_ok && hour < 24
+}
+
+#[derive(sea_orm::FromQueryResult)]
+struct UsageAgg {
+    ip: String,
+    total: i64,
+    last_key: String,
+}
+
+/// Per-IP usage totals over an arbitrary [start, end] window of hours.
 pub async fn handle_list_usage(
     Extension(state): Extension<AdminState>,
     Query(q): Query<UsageQuery>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    use sea_orm::{ConnectionTrait, FromQueryResult as _, Statement};
+
+    let now_key = Local::now().format("%Y-%m-%dT%H").to_string();
+    let end = match q.end.as_deref() {
+        Some(k) if valid_hour_key(k) => k.to_string(),
+        Some(_) => {
+            return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "end must be an hour key like 2026-09-28T14"}))));
+        }
+        None => now_key.clone(),
+    };
+    let start = match q.start.as_deref() {
+        Some(k) if valid_hour_key(k) => k.to_string(),
+        Some(_) => {
+            return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "start must be an hour key like 2026-09-28T14"}))));
+        }
+        // default window: last 24 hours
+        None => {
+            let end_dt = chrono::NaiveDate::parse_from_str(&end[..10], "%Y-%m-%d")
+                .ok()
+                .and_then(|d| {
+                    d.and_hms_opt(end[11..13].parse::<u32>().unwrap_or(0), 0, 0)
+                })
+                .unwrap_or_else(|| chrono::Local::now().naive_local());
+            (end_dt - chrono::Duration::hours(23))
+                .format("%Y-%m-%dT%H")
+                .to_string()
+        }
+    };
+
+    let ip_filter = match q.ip.as_deref() {
+        Some(ip) if ip.parse::<std::net::IpAddr>().is_ok() => format!("AND ip = '{}'", ip),
+        Some(_) => {
+            return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "invalid ip"}))));
+        }
+        None => String::new(),
+    };
+
     let db_conn = state.db.orm_db();
-    let query = traffic_usage::Entity::find();
-    let usage = match q.ip {
-        Some(ip) => query.filter(traffic_usage::Column::Ip.eq(&ip)).all(db_conn).await,
-        None => query.all(db_conn).await,
-    }.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))))?;
-    Ok(Json(serde_json::json!({"usage": usage})))
+    let stmt = Statement::from_string(
+        db_conn.get_database_backend(),
+        format!(
+            "SELECT ip, SUM(bytes) AS total, MAX(period_key) AS last_key \
+             FROM traffic_usage \
+             WHERE period_type = 'hour' AND period_key >= '{}' AND period_key <= '{}' {} \
+             GROUP BY ip ORDER BY total DESC",
+            start, end, ip_filter
+        ),
+    );
+    let results = db_conn
+        .query_all(stmt)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))))?;
+    let rows: Vec<UsageAgg> = results
+        .iter()
+        .map(|r| UsageAgg::from_query_result(r, ""))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))))?;
+
+    // Attach the whitelist comment/hostname so the usage view can show whose
+    // device each IP is. Duplicate whitelist rows per IP may exist; prefer a
+    // non-empty comment, then hostname.
+    let mut labels: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
+    if !rows.is_empty() {
+        let ips: Vec<String> = rows.iter().map(|r| r.ip.clone()).collect();
+        let wl_rows = ip_whitelist::Entity::find()
+            .filter(ip_whitelist::Column::Ip.is_in(ips))
+            .all(db_conn).await
+            .unwrap_or_default();
+        for w in wl_rows {
+            let e = labels.entry(w.ip).or_insert((None, None));
+            if e.0.is_none() && w.comment.as_deref().map_or(false, |c| !c.is_empty()) {
+                e.0 = w.comment;
+            }
+            if e.1.is_none() && w.hostname.as_deref().map_or(false, |h| !h.is_empty()) {
+                e.1 = w.hostname;
+            }
+        }
+    }
+
+    Ok(Json(serde_json::json!({
+        "start": start,
+        "end": end,
+        "usage": rows.into_iter().map(|r| {
+            let (comment, hostname) = match labels.get(&r.ip) {
+                Some((c, h)) => (c.clone(), h.clone()),
+                None => (None, None),
+            };
+            serde_json::json!({
+                "ip": r.ip,
+                "bytes": r.total,
+                "last_key": r.last_key,
+                "comment": comment,
+                "hostname": hostname,
+            })
+        }).collect::<Vec<_>>(),
+    })))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_valid_hour_key() {
+        assert!(valid_hour_key("2026-09-28T00"));
+        assert!(valid_hour_key("2026-09-28T23"));
+        assert!(!valid_hour_key("2026-09-28T24"));
+        assert!(!valid_hour_key("2026-9-28T00"));
+        assert!(!valid_hour_key("2026-09-28T0"));
+        assert!(!valid_hour_key("2026-09-28"));
+        assert!(!valid_hour_key("2026-09-28T00:00"));
+        assert!(!valid_hour_key("garbage"));
+    }
+
+    #[test]
+    fn test_period_window() {
+        use chrono::Datelike as _;
+        for p in ["hour", "day", "week", "month", "other"] {
+            let (s, e) = period_window(p);
+            assert!(valid_hour_key(&s) && valid_hour_key(&e), "{}: {} {}", p, s, e);
+            assert!(s <= e, "{}: start {} after end {}", p, s, e);
+        }
+        // day window starts at T00 of today
+        let (s, _) = period_window("day");
+        assert!(s.ends_with("T00"), "day start: {}", s);
+        // week window starts on Monday
+        let now = Local::now();
+        let (s, _) = period_window("week");
+        let monday = now.date_naive() - chrono::Duration::days(now.weekday().num_days_from_monday() as i64);
+        assert!(s.starts_with(&monday.format("%Y-%m-%d").to_string()), "week start: {}", s);
+        // month window starts on the 1st
+        let (s, _) = period_window("month");
+        assert!(s.ends_with("-01T00"), "month start: {}", s);
+    }
 
     #[test]
     fn test_period_key_formats() {
