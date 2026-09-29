@@ -12,3 +12,4 @@ dist/
 graphify-out/
 release/
 vendor/kcp-sys/*.o
+data/
