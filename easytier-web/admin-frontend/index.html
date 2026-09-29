@@ -822,6 +822,29 @@ tr:hover td { background: rgba(26,115,232,0.03); }
     }).catch(function() {});
   }
 
+  // Copy helper: navigator.clipboard needs a secure context (HTTPS/localhost);
+  // when the panel is served over plain HTTP on a LAN IP, fall back to a
+  // temporary textarea + execCommand("copy") inside the click gesture.
+  function copyText(text) {
+    if (navigator.clipboard && window.isSecureContext) {
+      return navigator.clipboard.writeText(text);
+    }
+    var ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.top = "0";
+    ta.style.left = "0";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    ta.setSelectionRange(0, text.length);
+    var ok = false;
+    try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+    document.body.removeChild(ta);
+    return ok ? Promise.resolve() : Promise.reject(new Error("execCommand copy failed"));
+  }
+
   function init() {
     if (token && username) {
       showApp();
@@ -1060,14 +1083,10 @@ tr:hover td { background: rgba(26,115,232,0.03); }
   });
   $("#client-config-copy").addEventListener("click", function() {
     var text = $("#client-config-value").textContent || "";
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).then(
-        function() { toast("配置已复制", "success"); },
-        function() { toast("复制失败，请手动选择复制", "error"); }
-      );
-    } else {
-      toast("复制失败，请手动选择复制", "error");
-    }
+    copyText(text).then(
+      function() { toast("配置已复制", "success"); },
+      function() { toast("复制失败，请手动选择复制", "error"); }
+    );
   });
 
   // ── Audit log ─────────────────────
@@ -1442,14 +1461,10 @@ tr:hover td { background: rgba(26,115,232,0.03); }
 
   $("#secret-issued-value").addEventListener("click", function() {
     var text = this.textContent || "";
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).then(
-        function() { toast("密钥已复制", "success"); },
-        function() { toast("复制失败，请手动选择复制", "error"); }
-      );
-    } else {
-      toast("复制失败，请手动选择复制", "error");
-    }
+    copyText(text).then(
+      function() { toast("密钥已复制", "success"); },
+      function() { toast("复制失败，请手动选择复制", "error"); }
+    );
   });
 
   $("#secret-issued-close").addEventListener("click", function() {
