@@ -1,14 +1,21 @@
+use std::net::Ipv4Addr;
 use std::sync::Arc;
+use std::time::Duration;
+
+use pnet::packet::ipv4::MutableIpv4Packet;
 
 use crate::{
     common::{
+        config::{ConfigLoader, TomlConfigLoader},
         error::Error,
         global_ctx::{
             tests::{get_mock_global_ctx, get_mock_global_ctx_with_network},
-            NetworkIdentity,
+            GlobalCtx, NetworkIdentity,
         },
+        stun::MockStunInfoCollector,
         PeerId,
     },
+    proto::common::NatType,
     tunnel::ring::create_ring_tunnel_pair,
 };
 
@@ -74,6 +81,358 @@ pub async fn wait_route_appear(
 ) -> Result<(), Error> {
     wait_route_appear_with_cost(peer_mgr.clone(), target_peer.my_peer_id(), None).await?;
     wait_route_appear_with_cost(target_peer, peer_mgr.my_peer_id(), None).await
+}
+
+/// In-process (no netns / no root) three-node topology for traffic
+/// accounting tests: `a` and `b` are directly connected, `c` reaches `a`
+/// through `b` acting as relay, mirroring the netns three_node topology.
+mod ip_usage_tests {
+    use super::*;
+
+    async fn create_mock_peer_manager_with_ipv4(
+        ipv4: Option<&str>,
+        proxy_cidr: Option<&str>,
+        enable_usage: bool,
+    ) -> Arc<PeerManager> {
+        let (s, _r) = create_packet_recv_chan();
+        let config = TomlConfigLoader::default();
+        config.set_inst_name(format!("test_{}", config.get_id()));
+        if let Some(ipv4) = ipv4 {
+            config.set_ipv4(Some(ipv4.parse().unwrap()));
+        }
+        if let Some(proxy_cidr) = proxy_cidr {
+            config
+                .add_proxy_cidr(proxy_cidr.parse().unwrap(), None)
+                .unwrap();
+        }
+        let g = Arc::new(GlobalCtx::new(config));
+        g.replace_stun_info_collector(Box::new(MockStunInfoCollector {
+            udp_nat_type: NatType::Unknown,
+        }));
+        let mut peer_mgr = PeerManager::new(RouteAlgoType::Ospf, g, s);
+        if enable_usage {
+            assert!(
+                peer_mgr.enable_ip_usage_recorder_for_test(),
+                "recorder must be created when ipv4 exists"
+            );
+        }
+        let peer_mgr = Arc::new(peer_mgr);
+        peer_mgr.run().await.unwrap();
+        peer_mgr
+    }
+
+    /// Builds an inner IPv4 packet shaped like a ping: 20-byte IP header, an
+    /// 8-byte transport header (ICMP-echo-like stand-in) plus `payload` data
+    /// bytes; the accounted size is therefore 20 + 8 + payload bytes (D1).
+    fn make_ipv4_packet(src: Ipv4Addr, dst: Ipv4Addr, payload: usize) -> crate::tunnel::packet_def::ZCPacket {
+        let mut buf = vec![0u8; 20 + 8 + payload];
+        let mut pkt = MutableIpv4Packet::new(&mut buf).unwrap();
+        pkt.set_version(4);
+        pkt.set_header_length(5);
+        pkt.set_total_length((20 + 8 + payload) as u16);
+        pkt.set_next_level_protocol(pnet::packet::ip::IpNextHeaderProtocols::Icmp);
+        pkt.set_source(src);
+        pkt.set_destination(dst);
+        crate::tunnel::packet_def::ZCPacket::new_with_payload(&buf)
+    }
+
+    fn make_ipv6_like_packet(payload_len: usize) -> crate::tunnel::packet_def::ZCPacket {
+        // version nibble 6: rejected by the ipv4 accounting filter
+        let mut buf = vec![0u8; 40 + payload_len];
+        buf[0] = 0x60;
+        crate::tunnel::packet_def::ZCPacket::new_with_payload(&buf)
+    }
+
+    async fn wait_usage<F: Fn(&Vec<crate::peers::ip_usage::UsageEntry>) -> bool + Send>(
+        pm: &Arc<PeerManager>,
+        timeout: Duration,
+        cond: F,
+    ) -> Vec<crate::peers::ip_usage::UsageEntry> {
+        let recorder = pm.get_ip_usage_recorder().unwrap();
+        let now = std::time::Instant::now();
+        loop {
+            let snapshot = recorder.take_snapshot();
+            if cond(&snapshot) {
+                return snapshot;
+            }
+            assert!(
+                now.elapsed() < timeout,
+                "usage condition not met in {:?}, snapshot: {:?}",
+                timeout,
+                snapshot
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_ip_usage_tx_dropped_without_route_not_counted() {
+        // TX accounting must happen only after a destination peer is
+        // confirmed: an agent with accounting enabled but no route for the
+        // destination drops the packet, and a dropped packet must not
+        // produce a down entry.
+        let agent = create_mock_peer_manager_with_ipv4(Some("10.144.144.3"), None, true).await;
+        let me: Ipv4Addr = "10.144.144.3".parse().unwrap();
+        let user: Ipv4Addr = "10.144.144.1".parse().unwrap();
+        for _ in 0..3 {
+            agent
+                .send_msg_by_ip(
+                    make_ipv4_packet(me, user, 40),
+                    std::net::IpAddr::V4(user),
+                )
+                .await
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let snapshot = agent.get_ip_usage_recorder().unwrap().take_snapshot();
+        assert!(
+            snapshot.is_empty(),
+            "dropped packets must not be accounted: {:?}",
+            snapshot
+        );
+
+        // sanity: once a route exists, the same send path is accounted
+        // (down only: the relay peer has no recorder)
+        let peer = create_mock_peer_manager_with_ipv4(Some("10.144.144.2"), None, false).await;
+        connect_peer_manager(agent.clone(), peer.clone()).await;
+        wait_route_appear(agent.clone(), peer.clone()).await.unwrap();
+        let peer_ip: Ipv4Addr = "10.144.144.2".parse().unwrap();
+        for _ in 0..2 {
+            agent
+                .send_msg_by_ip(
+                    make_ipv4_packet(me, peer_ip, 40),
+                    std::net::IpAddr::V4(peer_ip),
+                )
+                .await
+                .unwrap();
+        }
+        let snapshot = wait_usage(&agent, Duration::from_secs(5), |s| {
+            s.len() == 1 && s[0].ip == peer_ip && s[0].down == 2 * (20 + 8 + 40) as u64
+        })
+        .await;
+        assert_eq!(snapshot.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_ip_usage_relay_scenario() {
+        // inst1 (.1) <-> inst2 (.2) direct; inst3 (.3) behind inst2 (relay).
+        // inst3 is the accounting "agent"; inst2 also has accounting enabled
+        // and must stay empty: a relay never decrypts forwarded packets and
+        // never originates them through send_msg_by_ip.
+        let inst1 = create_mock_peer_manager_with_ipv4(Some("10.144.144.1"), None, false).await;
+        let inst2 = create_mock_peer_manager_with_ipv4(Some("10.144.144.2"), None, true).await;
+        let inst3 = create_mock_peer_manager_with_ipv4(Some("10.144.144.3"), None, true).await;
+
+        connect_peer_manager(inst1.clone(), inst2.clone()).await;
+        connect_peer_manager(inst3.clone(), inst2.clone()).await;
+
+        wait_route_appear(inst1.clone(), inst2.clone()).await.unwrap();
+        wait_route_appear(inst2.clone(), inst3.clone()).await.unwrap();
+        wait_route_appear(inst1.clone(), inst3.clone()).await.unwrap();
+
+        // user -> agent request: N packets of 20+8+S inner bytes each
+        const N: u64 = 5;
+        const S: usize = 100;
+        const BYTES_PER_PACKET: u64 = (20 + 8 + S) as u64;
+        let user: Ipv4Addr = "10.144.144.1".parse().unwrap();
+        let agent: Ipv4Addr = "10.144.144.3".parse().unwrap();
+        for _ in 0..N {
+            inst1
+                .send_msg_by_ip(
+                    make_ipv4_packet(user, agent, S),
+                    std::net::IpAddr::V4(agent),
+                )
+                .await
+                .unwrap();
+        }
+        // agent -> user replies
+        for _ in 0..N {
+            inst3
+                .send_msg_by_ip(
+                    make_ipv4_packet(agent, user, S),
+                    std::net::IpAddr::V4(user),
+                )
+                .await
+                .unwrap();
+        }
+
+        // inst3 must show exactly one entry: user .1 with up == down == N * (28 + S)
+        let snapshot = wait_usage(&inst3, Duration::from_secs(5), |s| {
+            s.len() == 1
+                && s[0].ip == user
+                && s[0].up == N * BYTES_PER_PACKET
+                && s[0].down == N * BYTES_PER_PACKET
+        })
+        .await;
+        assert_eq!(snapshot[0].up, N * BYTES_PER_PACKET);
+        assert_eq!(snapshot[0].down, N * BYTES_PER_PACKET);
+
+        // the relay (inst2) must not count anything
+        let relay_snapshot = inst2.get_ip_usage_recorder().unwrap().take_snapshot();
+        assert_eq!(relay_snapshot.len(), 0, "relay must not account traffic");
+
+        // exclusions via the same relay path: broadcast dst, "proxy" dst and
+        // ipv6-looking payloads are delivered to inst3 but must not count
+        let before = inst3.get_ip_usage_recorder().unwrap().take_snapshot();
+        let (up_before, down_before) = before
+            .iter()
+            .fold((0u64, 0u64), |(u, d), e| (u + e.up, d + e.down));
+        inst1
+            .send_msg_by_ip(
+                make_ipv4_packet(user, "10.144.144.255".parse().unwrap(), S),
+                std::net::IpAddr::V4(agent),
+            )
+            .await
+            .unwrap();
+        inst1
+            .send_msg_by_ip(
+                make_ipv4_packet(user, "10.1.2.4".parse().unwrap(), S),
+                std::net::IpAddr::V4(agent),
+            )
+            .await
+            .unwrap();
+        inst1
+            .send_msg_by_ip(make_ipv6_like_packet(S), std::net::IpAddr::V4(agent))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let after = inst3.get_ip_usage_recorder().unwrap().take_snapshot();
+        let (up_after, down_after) = after
+            .iter()
+            .fold((0u64, 0u64), |(u, d), e| (u + e.up, d + e.down));
+        assert_eq!((up_before, down_before), (up_after, down_after), "excluded packets must not change accounting, snapshot: {:?}", after);
+        assert_eq!(
+            inst2.get_ip_usage_recorder().unwrap().take_snapshot().len(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ip_usage_p2p_scenario_and_switch_off() {
+        // direct p2p: user inst1 (.1) -> agent inst2 (.2)
+        let inst1 = create_mock_peer_manager_with_ipv4(Some("10.144.144.1"), None, false).await;
+        let inst2 = create_mock_peer_manager_with_ipv4(Some("10.144.144.2"), None, true).await;
+        connect_peer_manager(inst1.clone(), inst2.clone()).await;
+        wait_route_appear(inst1.clone(), inst2.clone()).await.unwrap();
+
+        let user: Ipv4Addr = "10.144.144.1".parse().unwrap();
+        let agent: Ipv4Addr = "10.144.144.2".parse().unwrap();
+        const N: u64 = 3;
+        const S: usize = 56;
+        const BYTES_PER_PACKET: u64 = (20 + 8 + S) as u64;
+        for _ in 0..N {
+            inst1
+                .send_msg_by_ip(
+                    make_ipv4_packet(user, agent, S),
+                    std::net::IpAddr::V4(agent),
+                )
+                .await
+                .unwrap();
+        }
+        for _ in 0..N {
+            inst2
+                .send_msg_by_ip(
+                    make_ipv4_packet(agent, user, S),
+                    std::net::IpAddr::V4(user),
+                )
+                .await
+                .unwrap();
+        }
+
+        let snapshot = wait_usage(&inst2, Duration::from_secs(5), |s| {
+            s.len() == 1
+                && s[0].ip == user
+                && s[0].up == N * BYTES_PER_PACKET
+                && s[0].down == N * BYTES_PER_PACKET
+        })
+        .await;
+        assert_eq!(snapshot.len(), 1);
+
+        // switch off: a fresh node with a virtual ipv4 but accounting
+        // disabled (TRAFFIC_ACCOUNTING unset in the test env) never gets a
+        // recorder; exchanging packets with it counts nothing anywhere.
+        let inst1_recorder = inst1.get_ip_usage_recorder();
+        assert!(inst1_recorder.is_none());
+        let inst5 = create_mock_peer_manager_with_ipv4(Some("10.144.144.5"), None, false).await;
+        connect_peer_manager(inst1.clone(), inst5.clone()).await;
+        wait_route_appear(inst1.clone(), inst5.clone()).await.unwrap();
+        let peer5: Ipv4Addr = "10.144.144.5".parse().unwrap();
+        for _ in 0..N {
+            inst1
+                .send_msg_by_ip(
+                    make_ipv4_packet(user, peer5, S),
+                    std::net::IpAddr::V4(peer5),
+                )
+                .await
+                .unwrap();
+            inst5
+                .send_msg_by_ip(
+                    make_ipv4_packet(peer5, user, S),
+                    std::net::IpAddr::V4(user),
+                )
+                .await
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            inst5.get_ip_usage_recorder().is_none(),
+            "accounting must stay off without TRAFFIC_ACCOUNTING=1"
+        );
+        // inst2 is unaffected: only its own user traffic (.1) is in the table
+        let snapshot = inst2.get_ip_usage_recorder().unwrap().take_snapshot();
+        assert_eq!(snapshot.len(), 1, "{:?}", snapshot);
+        assert_eq!(snapshot[0].ip, user);
+    }
+
+    #[tokio::test]
+    async fn test_ip_usage_proxy_route_scenario() {
+        // inst3 announces proxy network 10.1.2.0/24; packets from inst1
+        // addressed to 10.1.2.4 are routed to inst3 (via inst2 relay) but
+        // must not be accounted: neither end of the inner packet is the
+        // agent ip <-> user pair defined by D3.
+        let inst1 = create_mock_peer_manager_with_ipv4(Some("10.144.144.1"), None, false).await;
+        let inst2 = create_mock_peer_manager_with_ipv4(Some("10.144.144.2"), None, true).await;
+        let inst3 =
+            create_mock_peer_manager_with_ipv4(Some("10.144.144.3"), Some("10.1.2.0/24"), true)
+                .await;
+
+        connect_peer_manager(inst1.clone(), inst2.clone()).await;
+        connect_peer_manager(inst3.clone(), inst2.clone()).await;
+        wait_route_appear(inst1.clone(), inst2.clone()).await.unwrap();
+        wait_route_appear(inst2.clone(), inst3.clone()).await.unwrap();
+        wait_route_appear(inst1.clone(), inst3.clone()).await.unwrap();
+
+        // wait until inst1 learned the proxy route to inst3
+        let now = std::time::Instant::now();
+        loop {
+            let routes = inst1.list_routes().await;
+            if routes
+                .iter()
+                .any(|r| r.proxy_cidrs.contains(&"10.1.2.0/24".to_owned()))
+            {
+                break;
+            }
+            assert!(now.elapsed() < Duration::from_secs(5), "proxy route not learned: {:?}", routes);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let user: Ipv4Addr = "10.144.144.1".parse().unwrap();
+        let lan_host: Ipv4Addr = "10.1.2.4".parse().unwrap();
+        for _ in 0..4 {
+            inst1
+                .send_msg_by_ip(
+                    make_ipv4_packet(user, lan_host, 64),
+                    std::net::IpAddr::V4(lan_host),
+                )
+                .await
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        // nothing accounted anywhere: proxy network hosts are not user ips
+        assert_eq!(inst3.get_ip_usage_recorder().unwrap().take_snapshot().len(), 0);
+        assert_eq!(inst2.get_ip_usage_recorder().unwrap().take_snapshot().len(), 0);
+    }
 }
 
 #[tokio::test]

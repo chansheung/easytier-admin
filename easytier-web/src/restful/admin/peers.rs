@@ -26,6 +26,20 @@ pub struct ReportedPeer {
     pub tx_bytes: Option<u64>,
 }
 
+/// Per-user-IP traffic increments reported by an agent: `up` is user ->
+/// agent, `down` is agent -> user. The IP is a dotted-decimal IPv4 string.
+/// Field names deliberately avoid rx/tx (whose direction depends on which
+/// side of the link you stand on). `up`/`down` default to 0 so a single
+/// entry that omits one of them cannot fail the whole request body.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReportedUsage {
+    pub ip: String,
+    #[serde(default)]
+    pub up: u64,
+    #[serde(default)]
+    pub down: u64,
+}
+
 #[derive(Debug, Serialize)]
 pub struct PeersResponse {
     pub peers: Vec<ReportedPeer>,
@@ -36,6 +50,10 @@ pub struct ReportPeersRequest {
     #[serde(default)]
     pub reporter: Option<String>,
     pub peers: Vec<ReportedPeer>,
+    /// Incremental per-IP usage (user <-> agent inner-packet bytes), only
+    /// accepted from registered agent nodes. Older agents omit the field.
+    #[serde(default)]
+    pub usage: Vec<ReportedUsage>,
 }
 
 pub struct PeerStore {
@@ -83,7 +101,25 @@ pub async fn handle_report_peers(
         .map_err(|e| (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e.to_string()}))))?;
 
     if state.traffic_state.is_some() {
-        super::traffic::process_report(&state, &req).await;
+        // A usage-processing failure must fail the whole request with a
+        // non-2xx status: the reporter commits (and clears) its local
+        // increments only after a 2xx response, so answering "ok" after a
+        // lost DB write would silently drop that delta. `process_report` is
+        // transactional, so the failure left nothing behind and the next
+        // cycle's retry re-records the full delta without double-counting.
+        if let Err(e) = super::traffic::process_report(&state.db, &req).await {
+            tracing::error!(
+                "Usage report from {} rejected: {} (reporter keeps entries for retry)",
+                req.reporter.as_deref().unwrap_or("unknown"),
+                e
+            );
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": format!("failed to process usage report: {}", e)
+                })),
+            ));
+        }
     }
 
     let now = chrono::Utc::now().fixed_offset();
@@ -244,5 +280,63 @@ mod tests {
         let json3 = r#"{"peers": []}"#;
         let req3: ReportPeersRequest = serde_json::from_str(json3).unwrap();
         assert_eq!(req3.reporter, None);
+    }
+
+    #[test]
+    fn test_report_request_usage_field() {
+        // 旧上报体：不含 usage 字段，仍能反序列化（空 Vec）
+        let old_body = r#"{"reporter":"10.0.0.2/24","peers":[{"peer_id":7,"ip":"10.0.0.5","rx_bytes":100,"tx_bytes":50}]}"#;
+        let req: ReportPeersRequest = serde_json::from_str(old_body).unwrap();
+        assert_eq!(req.reporter, Some("10.0.0.2/24".to_string()));
+        assert!(req.usage.is_empty());
+        assert_eq!(req.peers.len(), 1);
+
+        // 新上报体：usage 字段解析为 ReportedUsage
+        let new_body = r#"{"reporter":"10.0.0.2/24","peers":[],"usage":[{"ip":"10.0.0.5","up":123,"down":456}]}"#;
+        let req2: ReportPeersRequest = serde_json::from_str(new_body).unwrap();
+        assert_eq!(
+            req2.usage,
+            vec![ReportedUsage {
+                ip: "10.0.0.5".to_string(),
+                up: 123,
+                down: 456
+            }]
+        );
+
+        // usage 为空数组也合法
+        let empty_usage = r#"{"reporter":"10.0.0.2/24","peers":[],"usage":[]}"#;
+        let req3: ReportPeersRequest = serde_json::from_str(empty_usage).unwrap();
+        assert!(req3.usage.is_empty());
+
+        // 契约形态：序列化字段名必须是 ip / up / down
+        let entry = ReportedUsage {
+            ip: "10.0.0.5".to_string(),
+            up: 1,
+            down: 2,
+        };
+        let json = serde_json::to_string(&entry).unwrap();
+        assert_eq!(json, r#"{"ip":"10.0.0.5","up":1,"down":2}"#);
+    }
+
+    #[test]
+    fn test_reported_usage_missing_updown() {
+        // 缺 up/down 字段的条目按 0 处理，而不是让整个请求体反序列化失败。
+        let entry: ReportedUsage = serde_json::from_str(r#"{"ip":"10.0.0.5"}"#).unwrap();
+        assert_eq!(
+            entry,
+            ReportedUsage { ip: "10.0.0.5".to_string(), up: 0, down: 0 }
+        );
+
+        let entry: ReportedUsage = serde_json::from_str(r#"{"ip":"10.0.0.5","up":7}"#).unwrap();
+        assert_eq!((entry.up, entry.down), (7, 0));
+
+        let entry: ReportedUsage = serde_json::from_str(r#"{"ip":"10.0.0.5","down":9}"#).unwrap();
+        assert_eq!((entry.up, entry.down), (0, 9));
+
+        // 混合形态：同一条 usage 里有的条目全字段、有的缺字段。
+        let body = r#"{"reporter":"10.0.0.2","peers":[],"usage":[{"ip":"10.0.0.5","up":1,"down":2},{"ip":"10.0.0.6"}]}"#;
+        let req: ReportPeersRequest = serde_json::from_str(body).unwrap();
+        assert_eq!(req.usage.len(), 2);
+        assert_eq!((req.usage[1].up, req.usage[1].down), (0, 0));
     }
 }

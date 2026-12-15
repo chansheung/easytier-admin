@@ -31,6 +31,7 @@ use crate::gateway::tcp_proxy::{NatDstTcpConnector, TcpProxy, TcpProxyRpcService
 use crate::gateway::udp_proxy::UdpProxy;
 use crate::peer_center::instance::PeerCenterInstance;
 use crate::peers::peer_conn::PeerConnId;
+use crate::peers::ip_usage::UsageEntry;
 use crate::peers::peer_manager::{PeerManager, RouteAlgoType};
 use crate::peers::rpc_service::PeerManagerRpcService;
 use crate::peers::{create_packet_recv_chan, recv_packet_from_chan, PacketRecvChanReceiver};
@@ -225,6 +226,165 @@ impl RpcServerHook for InstanceRpcServerHook {
             ip_addr,
             self.rpc_portal_whitelist
         ));
+    }
+}
+
+/// Result of one admin peers-report cycle.
+#[derive(Debug)]
+struct AdminReportCycleResult {
+    peer_count: usize,
+    usage_count: usize,
+    status: Option<http_req::response::StatusCode>,
+}
+
+/// Builds the admin peers-report request body (blueprint D6). The optional
+/// `usage` field carries per-IP incremental byte counters (`up` = user→agent,
+/// `down` = agent→user) and is omitted entirely when there is nothing to
+/// report, so an old admin server sees exactly the historic body.
+fn build_peer_report_body(
+    reporter: &Option<String>,
+    peers: Vec<serde_json::Value>,
+    usage: &[UsageEntry],
+) -> String {
+    if usage.is_empty() {
+        serde_json::json!({
+            "reporter": reporter,
+            "peers": peers,
+        })
+        .to_string()
+    } else {
+        let usage: Vec<serde_json::Value> = usage
+            .iter()
+            .map(|e| {
+                serde_json::json!({
+                    "ip": e.ip.to_string(),
+                    "up": e.up,
+                    "down": e.down,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "reporter": reporter,
+            "peers": peers,
+            "usage": usage,
+        })
+        .to_string()
+    }
+}
+
+/// Sends one admin peers-report POST and returns the HTTP status code.
+fn send_admin_report(
+    url: &str,
+    body: &str,
+    sig: Option<&str>,
+) -> Result<http_req::response::StatusCode, String> {
+    let mut resp = Vec::new();
+    let uri = http_req::uri::Uri::try_from(url)
+        .map_err(|e| format!("Failed to parse admin API URL: {}", e))?;
+    let mut req = http_req::request::Request::new(&uri);
+    req.method(http_req::request::Method::POST)
+        .header("Content-Type", "application/json");
+    if let Some(sig) = sig {
+        req.header("X-Report-Sig", sig);
+    }
+    req.body(body.as_bytes())
+        .send(&mut resp)
+        .map(|r| r.status_code())
+        .map_err(|e| format!("Failed to report peers to admin: {}", e))
+}
+
+/// One admin peers-report cycle: builds the body (appending the usage
+/// increments when traffic accounting is enabled), sends it, and commits the
+/// usage snapshot only after a 2xx response (blueprint D5: failed reports
+/// keep their increments for the next cycle).
+async fn run_admin_report_cycle(
+    pm: &Arc<PeerManager>,
+    gctx: &ArcGlobalCtx,
+    url: &str,
+    usage_recorder: &Option<crate::peers::ip_usage::ArcIpUsageRecorder>,
+) -> AdminReportCycleResult {
+    let routes = pm.list_routes().await;
+    let peers = PeerManagerRpcService::list_peers(pm).await;
+    let pairs = list_peer_route_pair(peers, routes);
+    let reporter = gctx.get_ipv4().map(|ip| format!("{}", ip));
+    let peer_list: Vec<serde_json::Value> = pairs
+        .iter()
+        .map(|p| {
+            let route = p.route.as_ref();
+            let ip = route
+                .and_then(|r| r.ipv4_addr.as_ref())
+                .and_then(|ip| ip.address.as_ref())
+                .map(|a| format!("{}", a));
+            let hostname = route.map(|r| r.hostname.clone()).unwrap_or_default();
+            serde_json::json!({
+                "peer_id": route.map(|r| r.peer_id),
+                "ip": ip,
+                "hostname": if hostname.is_empty() { None } else { Some(&hostname) },
+                "rx_bytes": p.get_rx_bytes(),
+                "tx_bytes": p.get_tx_bytes(),
+            })
+        })
+        .collect();
+
+    let usage: Vec<UsageEntry> = usage_recorder
+        .as_ref()
+        .map(|r| r.take_snapshot())
+        .unwrap_or_default();
+    let body = build_peer_report_body(&reporter, peer_list, &usage);
+    let peer_count = pairs.len();
+
+    let sig_opt = std::env::var("TRAFFIC_REPORT_SECRET")
+        .ok()
+        .map(|secret| {
+            type HmacSha256 = Hmac<Sha256>;
+            let mut mac = HmacSha256::new_from_slice(secret.as_bytes())
+                .expect("HMAC accepts any key length for Sha256");
+            mac.update(body.as_bytes());
+            let bytes = mac.finalize().into_bytes();
+            bytes.iter().map(|b| format!("{:02x}", b)).collect::<String>()
+        });
+
+    let body_clone = body.clone();
+    let url_clone = url.to_string();
+    let sig_clone = sig_opt.clone();
+    // Wait for the HTTP result instead of detaching: the 2xx decision below
+    // must happen before the next cycle starts.
+    let send_result = tokio::task::spawn_blocking(move || {
+        send_admin_report(&url_clone, &body_clone, sig_clone.as_deref())
+    })
+    .await
+    .ok();
+
+    let status = match send_result {
+        Some(Ok(status)) => Some(status),
+        Some(Err(e)) => {
+            tracing::warn!("{}", e);
+            None
+        }
+        None => {
+            tracing::warn!("admin report task failed to join");
+            None
+        }
+    };
+
+    if let Some(status) = status {
+        if status.is_success() {
+            if let Some(recorder) = usage_recorder.as_ref() {
+                recorder.commit(&usage);
+            }
+        } else if !usage.is_empty() {
+            tracing::warn!(
+                status = u16::from(status),
+                entries = usage.len(),
+                "admin rejected usage report, entries kept for retry"
+            );
+        }
+    }
+
+    AdminReportCycleResult {
+        peer_count,
+        usage_count: usage.len(),
+        status,
     }
 }
 
@@ -467,85 +627,33 @@ impl Instance {
             });
         }
 
-        if let Ok(admin_api_url) = std::env::var("ADMIN_API_URL") {
+        if let Ok(admin_api_url) = std::env::var(crate::peers::ip_usage::ADMIN_API_URL_ENV) {
             let pm = peer_manager.clone();
             let gctx = global_ctx.clone();
             tokio::spawn(async move {
                 let url = format!("{}/api/v1/admin/peers/report", admin_api_url);
+                // Traffic accounting (blueprint D2/D5): present only when the
+                // peer manager was built with TRAFFIC_ACCOUNTING=1 and a
+                // virtual IPv4; otherwise usage stays absent from the body.
+                let usage_recorder = pm.get_ip_usage_recorder();
                 loop {
                     tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-                    let routes = pm.list_routes().await;
-                    let peers = PeerManagerRpcService::list_peers(&pm).await;
-                    let pairs = list_peer_route_pair(peers, routes);
-                    let reporter = gctx.get_ipv4().map(|ip| format!("{}", ip));
-                    let peer_list: Vec<serde_json::Value> = pairs
-                        .iter()
-                        .map(|p| {
-                            let route = p.route.as_ref();
-                            let ip = route
-                                .and_then(|r| r.ipv4_addr.as_ref())
-                                .and_then(|ip| ip.address.as_ref())
-                                .map(|a| format!("{}", a));
-                            let hostname = route.map(|r| r.hostname.clone()).unwrap_or_default();
-                            serde_json::json!({
-                                "peer_id": route.map(|r| r.peer_id),
-                                "ip": ip,
-                                "hostname": if hostname.is_empty() { None } else { Some(&hostname) },
-                                "rx_bytes": p.get_rx_bytes(),
-                                "tx_bytes": p.get_tx_bytes(),
-                            })
-                        })
-                        .collect();
-                    let body = serde_json::json!({
-                        "reporter": reporter,
-                        "peers": peer_list,
-                    })
-                    .to_string();
-
-                    let sig_opt = std::env::var("TRAFFIC_REPORT_SECRET")
-                        .ok()
-                        .map(|secret| {
-                            type HmacSha256 = Hmac<Sha256>;
-                            let mut mac = HmacSha256::new_from_slice(secret.as_bytes())
-                                .expect("HMAC accepts any key length for Sha256");
-                            mac.update(body.as_bytes());
-                            let bytes = mac.finalize().into_bytes();
-                            bytes.iter().map(|b| format!("{:02x}", b)).collect::<String>()
-                        });
-
-                    let url_clone = url.clone();
-                    let body_clone = body.clone();
-                    let count = peer_list.len();
-                    let sig_clone = sig_opt.clone();
-                    tokio::task::spawn_blocking(move || {
-                        let mut resp = Vec::new();
-                        let uri = match http_req::uri::Uri::try_from(url_clone.as_str()) {
-                            Ok(u) => u,
-                            Err(e) => {
-                                tracing::warn!("Failed to parse admin API URL: {}", e);
-                                return;
-                            }
-                        };
-                        let mut req = http_req::request::Request::new(&uri);
-                        req.method(http_req::request::Method::POST)
-                            .header("Content-Type", "application/json");
-                        if let Some(sig) = sig_clone.as_deref() {
-                            req.header("X-Report-Sig", sig);
+                    let ret =
+                        run_admin_report_cycle(&pm, &gctx, &url, &usage_recorder).await;
+                    if let Some(status) = ret.status {
+                        tracing::debug!(
+                            "Reported {} peers to admin, status: {}",
+                            ret.peer_count,
+                            u16::from(status)
+                        );
+                        if status.is_success() && ret.usage_count > 0 {
+                            tracing::info!(
+                                "Reported {} usage entries, status: {}",
+                                ret.usage_count,
+                                u16::from(status)
+                            );
                         }
-                        match req.body(&body_clone.as_bytes()).send(&mut resp) {
-                            Ok(r) => {
-                                tracing::debug!(
-                                    "Reported {} peers to admin, status: {}",
-                                    count,
-                                    r.status_code()
-                                );
-                            }
-                            Err(e) => {
-                                tracing::warn!("Failed to report peers to admin: {}", e);
-                            }
-                        }
-                    })
-                    .await.ok();
+                    }
                 }
             });
         }
@@ -1443,6 +1551,9 @@ mod tests {
         instance::instance::InstanceRpcServerHook, proto::rpc_impl::standalone::RpcServerHook,
     };
 
+    use super::{build_peer_report_body, run_admin_report_cycle, UsageEntry};
+    use std::time::Duration;
+
     #[tokio::test]
     async fn test_rpc_portal_whitelist() {
         use cidr::IpCidr;
@@ -1560,5 +1671,204 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Minimal HTTP server answering every request with `status`, sending
+    /// each received request body over a channel.
+    fn spawn_mock_admin_server(
+        status: u16,
+    ) -> (String, std::sync::mpsc::Receiver<String>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut conn) = conn else { break };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                // read until the full body (headers + content-length) arrived
+                let body_start = loop {
+                    let n = match conn.read(&mut tmp) {
+                        Ok(n) => n,
+                        Err(_) => break usize::MAX,
+                    };
+                    if n == 0 {
+                        break usize::MAX;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf
+                        .windows(4)
+                        .position(|w| w == b"\r\n\r\n")
+                    {
+                        let headers = String::from_utf8_lossy(&buf[..pos]).to_ascii_lowercase();
+                        let content_length: usize = headers
+                            .lines()
+                            .find(|l| l.starts_with("content-length:"))
+                            .and_then(|l| l.split(':').nth(1))
+                            .and_then(|v| v.trim().parse().ok())
+                            .unwrap_or(0);
+                        if buf.len() >= pos + 4 + content_length {
+                            break pos + 4;
+                        }
+                    }
+                };
+                if body_start == usize::MAX {
+                    continue;
+                }
+                let body = String::from_utf8_lossy(&buf[body_start..]).to_string();
+                let _ = tx.send(body);
+                let reason = if (200..300).contains(&status) {
+                    "OK"
+                } else {
+                    "Error"
+                };
+                let resp = format!(
+                    "HTTP/1.1 {} {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    status, reason
+                );
+                let _ = conn.write_all(resp.as_bytes());
+                let _ = conn.flush();
+            }
+        });
+        (format!("http://{}", addr), rx)
+    }
+
+    #[test]
+    fn test_build_peer_report_body_usage_shape() {
+        let peers = vec![serde_json::json!({
+            "peer_id": 7,
+            "ip": "10.0.10.9",
+            "hostname": "user-host",
+            "rx_bytes": 11,
+            "tx_bytes": 22,
+        })];
+
+        // without usage: byte-identical historic shape, no usage key
+        let body = build_peer_report_body(&Some("10.0.10.2/24".into()), peers.clone(), &[]);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(v.get("usage").is_none(), "{}", body);
+        assert_eq!(v["reporter"], "10.0.10.2/24");
+        assert_eq!(v["peers"][0]["rx_bytes"], 11);
+
+        // with usage: ip as dotted string, up/down as numbers
+        let usage = vec![UsageEntry {
+            ip: "10.0.10.5".parse().unwrap(),
+            up: 123,
+            down: 456,
+        }];
+        let body = build_peer_report_body(&Some("10.0.10.2/24".into()), peers, &usage);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let usage = v.get("usage").expect("usage key must exist");
+        assert_eq!(usage.as_array().unwrap().len(), 1);
+        assert_eq!(usage[0]["ip"], "10.0.10.5");
+        assert_eq!(usage[0]["up"], 123);
+        assert_eq!(usage[0]["down"], 456);
+        // peers and reporter untouched
+        assert_eq!(v["reporter"], "10.0.10.2/24");
+        assert_eq!(v["peers"][0]["tx_bytes"], 22);
+    }
+
+    #[tokio::test]
+    async fn test_admin_report_usage_commit_on_2xx_keep_on_error() {
+        use crate::peers::ip_usage::{ArcIpUsageRecorder, IpUsageRecorder};
+        use crate::peers::tests::create_mock_peer_manager;
+        use pnet::packet::ipv4::MutableIpv4Packet;
+        use std::sync::Arc;
+
+        let make_ipv4_packet = |src: &str, dst: &str| {
+            let mut buf = vec![0u8; 20 + 64];
+            let mut pkt = MutableIpv4Packet::new(&mut buf).unwrap();
+            pkt.set_version(4);
+            pkt.set_header_length(5);
+            pkt.set_total_length((20 + 64) as u16);
+            pkt.set_source(src.parse().unwrap());
+            pkt.set_destination(dst.parse().unwrap());
+            buf
+        };
+
+        let pm = create_mock_peer_manager().await;
+        let gctx = pm.get_global_ctx();
+        let recorder: ArcIpUsageRecorder = Arc::new(IpUsageRecorder::new(
+            "10.0.10.2/24".parse().unwrap(),
+            vec![],
+            vec![],
+        ));
+        // user -> agent (up) and agent -> user (down): 84 bytes each
+        recorder.record_rx_packet(&make_ipv4_packet("10.0.10.5", "10.0.10.2"));
+        recorder.record_tx_packet(&make_ipv4_packet("10.0.10.2", "10.0.10.5"));
+
+        // 2xx commits (clears) the snapshot and the body carries the entry
+        let (base, body_rx) = spawn_mock_admin_server(200);
+        let url = format!("{}/api/v1/admin/peers/report", base);
+        let ret = run_admin_report_cycle(&pm, &gctx, &url, &Some(recorder.clone())).await;
+        let status = ret.status.expect("status expected");
+        assert!(status.is_success(), "{}", u16::from(status));
+        assert_eq!(ret.usage_count, 1);
+
+        let body = body_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("request body");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["usage"][0]["ip"], "10.0.10.5");
+        assert_eq!(v["usage"][0]["up"], 84);
+        assert_eq!(v["usage"][0]["down"], 84);
+        // reporter is present even for a mock ctx without ipv4 (null)
+        assert!(v.get("reporter").is_some());
+        assert!(v.get("peers").is_some());
+
+        // committed: table is empty again
+        assert_eq!(recorder.take_snapshot().len(), 0);
+
+        // 5xx keeps the increments for the next cycle: record two more
+        // packets in each direction (2 * 84 bytes)
+        recorder.record_rx_packet(&make_ipv4_packet("10.0.10.5", "10.0.10.2"));
+        recorder.record_rx_packet(&make_ipv4_packet("10.0.10.5", "10.0.10.2"));
+        recorder.record_tx_packet(&make_ipv4_packet("10.0.10.2", "10.0.10.5"));
+        recorder.record_tx_packet(&make_ipv4_packet("10.0.10.2", "10.0.10.5"));
+        let (base, body_rx) = spawn_mock_admin_server(500);
+        let url = format!("{}/api/v1/admin/peers/report", base);
+        let ret = run_admin_report_cycle(&pm, &gctx, &url, &Some(recorder.clone())).await;
+        let status = ret.status.expect("status expected");
+        assert!(!status.is_success());
+        assert_eq!(u16::from(status), 500);
+        assert_eq!(ret.usage_count, 1);
+
+        let body = body_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("request body");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["usage"][0]["up"], 168, "{}", body);
+        assert_eq!(v["usage"][0]["down"], 168);
+
+        // kept: the snapshot still holds the failed report's increments;
+        // newly recorded bytes accumulate on top of them
+        let snapshot = recorder.take_snapshot();
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].up, 168);
+        assert_eq!(snapshot[0].down, 168);
+        recorder.record_rx_packet(&make_ipv4_packet("10.0.10.5", "10.0.10.2"));
+        let snapshot = recorder.take_snapshot();
+        assert_eq!(snapshot[0].up, 252);
+    }
+
+    #[tokio::test]
+    async fn test_admin_report_no_recorder_omits_usage() {
+        use crate::peers::tests::create_mock_peer_manager;
+
+        let pm = create_mock_peer_manager().await;
+        let gctx = pm.get_global_ctx();
+        let (base, body_rx) = spawn_mock_admin_server(200);
+        let url = format!("{}/api/v1/admin/peers/report", base);
+        let ret = run_admin_report_cycle(&pm, &gctx, &url, &None).await;
+        assert!(ret.status.unwrap().is_success());
+        assert_eq!(ret.usage_count, 0);
+
+        let body = body_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("request body");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(v.get("usage").is_none(), "{}", body);
+        assert!(v.get("peers").is_some());
     }
 }

@@ -9,7 +9,13 @@ pub struct Model {
     pub ip: String,
     pub period_type: String,
     pub period_key: String,
+    /// total = upload + download; kept as the quota / prune / compatibility
+    /// column (see migration m20261215_000013_usage_updown)
     pub bytes: i64,
+    /// user -> agent direction
+    pub upload_bytes: i64,
+    /// agent -> user direction
+    pub download_bytes: i64,
     pub updated_at: chrono::DateTime<chrono::FixedOffset>,
 }
 

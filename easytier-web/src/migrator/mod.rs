@@ -12,6 +12,7 @@ mod m20260926_000009_peer_last_seen;
 mod m20260927_000010_ip_whitelist_secret_ref;
 mod m20260927_000011_ban_and_audit;
 mod m20260928_000012_usage_range_index;
+mod m20261215_000013_usage_updown;
 pub struct Migrator;
 
 #[async_trait::async_trait]
@@ -30,6 +31,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20260927_000010_ip_whitelist_secret_ref::Migration),
             Box::new(m20260927_000011_ban_and_audit::Migration),
             Box::new(m20260928_000012_usage_range_index::Migration),
+            Box::new(m20261215_000013_usage_updown::Migration),
         ]
     }
 }

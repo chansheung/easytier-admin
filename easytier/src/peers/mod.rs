@@ -16,6 +16,8 @@ pub mod rpc_service;
 pub mod foreign_network_client;
 pub mod foreign_network_manager;
 
+pub mod ip_usage;
+
 pub mod encrypt;
 
 pub mod peer_task;

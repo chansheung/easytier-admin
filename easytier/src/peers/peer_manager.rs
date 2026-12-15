@@ -29,6 +29,7 @@ use crate::{
         PeerId,
     },
     peers::{
+        ip_usage::{traffic_accounting_enabled, ArcIpUsageRecorder, IpUsageRecorder},
         peer_conn::PeerConn,
         peer_rpc::PeerRpcManagerTransport,
         recv_packet_from_chan,
@@ -167,6 +168,11 @@ pub struct PeerManager {
     allow_loopback_tunnel: AtomicBool,
 
     self_tx_counters: SelfTxCounters,
+
+    // Traffic accounting (blueprint D2–D4): present only when
+    // TRAFFIC_ACCOUNTING=1 and this node has a virtual IPv4. The record
+    // path is lock-free and never allocates.
+    ip_usage_recorder: Option<ArcIpUsageRecorder>,
 }
 
 impl Debug for PeerManager {
@@ -292,6 +298,27 @@ impl PeerManager {
             ),
         };
 
+        // Traffic accounting (blueprint D7): only when explicitly enabled via
+        // TRAFFIC_ACCOUNTING=1 and only when this node already knows its own
+        // virtual IPv4. With the flag off this stays None and behavior is
+        // identical to before.
+        let ip_usage_recorder = if traffic_accounting_enabled() {
+            let recorder = IpUsageRecorder::from_global_ctx(&global_ctx);
+            if recorder.is_some() {
+                tracing::info!(
+                    my_ipv4 = ?global_ctx.get_ipv4().map(|x| x.address()),
+                    "traffic accounting enabled (TRAFFIC_ACCOUNTING=1)"
+                );
+            } else {
+                tracing::warn!(
+                    "TRAFFIC_ACCOUNTING=1 but no virtual ipv4 assigned, traffic accounting disabled"
+                );
+            }
+            recorder.map(Arc::new)
+        } else {
+            None
+        };
+
         PeerManager {
             my_peer_id,
 
@@ -327,7 +354,22 @@ impl PeerManager {
             allow_loopback_tunnel: AtomicBool::new(true),
 
             self_tx_counters,
+
+            ip_usage_recorder,
         }
+    }
+
+    /// The per-IP traffic usage recorder, when traffic accounting is enabled.
+    pub fn get_ip_usage_recorder(&self) -> Option<ArcIpUsageRecorder> {
+        self.ip_usage_recorder.clone()
+    }
+
+    /// Test-only override of the recorder, bypassing the environment switch.
+    /// Must be called before `run()` so the RX loop picks the recorder up.
+    #[cfg(test)]
+    pub fn enable_ip_usage_recorder_for_test(&mut self) -> bool {
+        self.ip_usage_recorder = IpUsageRecorder::from_global_ctx(&self.global_ctx).map(Arc::new);
+        self.ip_usage_recorder.is_some()
     }
 
     pub fn set_allow_loopback_tunnel(&self, allow_loopback_tunnel: bool) {
@@ -679,6 +721,7 @@ impl PeerManager {
 
         let compress_tx_bytes_before = self.self_tx_counters.compress_tx_bytes_before.clone();
         let compress_tx_bytes_after = self.self_tx_counters.compress_tx_bytes_after.clone();
+        let ip_usage_recorder = self.ip_usage_recorder.clone();
         let compress_rx_bytes_before =
             stats_mgr.get_counter(MetricName::CompressionBytesRxBefore, label_set.clone());
         let compress_rx_bytes_after =
@@ -778,6 +821,19 @@ impl PeerManager {
                         &route,
                     ) {
                         continue;
+                    }
+
+                    // Traffic accounting RX point (blueprint D2): the packet
+                    // is decrypted, decompressed and ACL-accepted plaintext
+                    // here, and still untouched by the packet pipelines. Only
+                    // inner IPv4 Data packets are accounted; the byte metric
+                    // is the inner IP packet length (D1).
+                    if let Some(recorder) = ip_usage_recorder.as_ref() {
+                        if ret.peer_manager_header().map(|h| h.packet_type)
+                            == Some(PacketType::Data as u8)
+                        {
+                            recorder.record_rx_packet(ret.payload());
+                        }
                     }
 
                     let mut processed = false;
@@ -1189,6 +1245,7 @@ impl PeerManager {
             tunnel::packet_def::PacketType::Data as u8,
         );
         self.run_nic_packet_process_pipeline(&mut msg).await;
+
         let cur_to_peer_id = msg.peer_manager_header().unwrap().to_peer_id.into();
         if cur_to_peer_id != 0 {
             return Self::send_msg_internal(
@@ -1208,6 +1265,15 @@ impl PeerManager {
         if dst_peers.is_empty() {
             tracing::info!("no peer id for ip: {}", ip_addr);
             return Ok(());
+        }
+
+        // Traffic accounting TX point (blueprint D2): only after routing
+        // confirmed a destination peer (an unroutable packet is dropped
+        // above and must not be accounted) and still plaintext before
+        // compression, so the byte metric is the inner IP packet length
+        // (D1).
+        if let Some(recorder) = self.ip_usage_recorder.as_ref() {
+            recorder.record_tx_packet(msg.payload());
         }
 
         self.self_tx_counters

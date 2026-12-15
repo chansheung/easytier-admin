@@ -23,6 +23,7 @@ services:
       - TZ=Asia/Shanghai
       - ADMIN_API_URL=http://10.0.10.1:11211
       - TRAFFIC_REPORT_SECRET=${TRAFFIC_REPORT_SECRET:-easytier-admin-secret-change-me}
+      - TRAFFIC_ACCOUNTING=1
 
 volumes:
   agent-data:

@@ -374,6 +374,22 @@ tr:hover td { background: rgba(26,115,232,0.03); }
   font-size: 14px;
 }
 
+.table-note {
+  margin: 8px 0 0;
+  padding: 8px 14px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.6;
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius);
+}
+
+th.num, td.num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
 /* ── Modal ─────────────────────────────── */
 .modal-overlay {
   display: none;
@@ -617,15 +633,18 @@ tr:hover td { background: rgba(26,115,232,0.03); }
             <tr>
               <th>IP 地址</th>
               <th>备注</th>
-              <th>用量</th>
+              <th class="num" title="该用户发给 agent 的流量">上传</th>
+              <th class="num" title="agent 发给该用户的流量">下载</th>
+              <th class="num" title="上传 + 下载；流量限额按此合计值判断">合计</th>
               <th>最新活跃</th>
             </tr>
           </thead>
           <tbody id="traffic-usage-body">
-            <tr class="loading-row"><td colspan="4"><div class="spinner"></div></td></tr>
+            <tr class="loading-row"><td colspan="6"><div class="spinner"></div></td></tr>
           </tbody>
         </table>
       </div>
+      <p class="table-note">上传 = 该用户发给 agent 的流量；下载 = agent 发给该用户的流量（按该 IP 的用量视角统计）。流量限额按「合计」（上传 + 下载）判断是否封禁。</p>
     </div>
 
     <!-- Guest Secrets Tab -->
@@ -1270,7 +1289,7 @@ tr:hover td { background: rgba(26,115,232,0.03); }
 
   function loadTrafficUsage() {
     var tbody = $("#traffic-usage-body");
-    tbody.innerHTML = '<tr class="loading-row"><td colspan="4"><div class="spinner"></div></td></tr>';
+    tbody.innerHTML = '<tr class="loading-row"><td colspan="6"><div class="spinner"></div></td></tr>';
     if (!$("#usage-start").value || !$("#usage-end").value) {
       var now0 = new Date();
       $("#usage-start").value = toLocalInput(new Date(now0.getTime() - 23 * 3600 * 1000));
@@ -1284,7 +1303,7 @@ tr:hover td { background: rgba(26,115,232,0.03); }
       .then(function(data) {
         var usage = data.usage || [];
         if (!Array.isArray(usage) || usage.length === 0) {
-          tbody.innerHTML = '<tr><td colspan="4" class="empty-state">该时间窗口内暂无用量数据</td></tr>';
+          tbody.innerHTML = '<tr><td colspan="6" class="empty-state">该时间窗口内暂无用量数据</td></tr>';
           return;
         }
         var html = "";
@@ -1293,14 +1312,16 @@ tr:hover td { background: rgba(26,115,232,0.03); }
           html += "<tr>"
             + '<td class="mono">' + escapeHtml(u.ip) + "</td>"
             + "<td>" + escapeHtml(label) + "</td>"
-            + "<td>" + formatBytes(u.bytes) + "</td>"
+            + '<td class="num">' + formatBytes(u.upload_bytes) + "</td>"
+            + '<td class="num">' + formatBytes(u.download_bytes) + "</td>"
+            + '<td class="num">' + formatBytes(u.bytes) + "</td>"
             + "<td>" + formatHourKey(u.last_key) + "</td>"
             + "</tr>";
         });
         tbody.innerHTML = html;
       })
       .catch(function(err) {
-        tbody.innerHTML = '<tr><td colspan="4" class="empty-state">' + escapeHtml(err.message) + '</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="6" class="empty-state">' + escapeHtml(err.message) + '</td></tr>';
       });
   }
   $$("button[data-usage-range]").forEach(function(btn) {
