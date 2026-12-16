@@ -13,3 +13,5 @@ graphify-out/
 release/
 vendor/kcp-sys/*.o
 data/
+.dsh_flowcraft/
+.mnemon/

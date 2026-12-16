@@ -64,27 +64,40 @@ async fn main() {
         if secrets_enabled { "on" } else { "off" }
     );
 
+    // 10s bounds the whole request including the response body; the connect
+    // phase alone gets 2s, so a down tunnel fails fast instead of eating the
+    // whole budget and stalling the 2s/4s/8s fast-retry cadence below.
     let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(2))
         .timeout(Duration::from_secs(10))
         .build()
         .expect("Failed to build HTTP client");
 
     let mut shutdown = Box::pin(tokio::signal::ctrl_c());
 
+    // Retry cadence. Right after start the tunnel to the admin is not up yet,
+    // so the first attempts fail; waiting the full interval after each
+    // failure kept agents blind for guest secrets for ~50s after a restart.
+    // Failures therefore back off quickly (2s, 4s, 8s, 16s, ...) capped at the
+    // configured interval, so a long outage settles at today's steady-state
+    // cadence instead of hammering the admin or flooding the log.
+    let mut failures: u32 = 0;
     loop {
-        tokio::select! {
+        let whitelist_reached = tokio::select! {
             _ = &mut shutdown => {
                 tracing::info!("Received shutdown signal, exiting");
                 break;
             }
-            result = sync_once(&client, &url, &file) => {
-                if let Err(e) = result {
+            result = sync_once(&client, &url, &file) => match result {
+                Ok(reached) => reached,
+                Err(e) => {
                     tracing::error!("Sync error: {}", e);
+                    true // admin answered; the error is on our side
                 }
-            }
-        }
-        if secrets_enabled {
-            if let Err(e) = secrets_sync_once(
+            },
+        };
+        let secrets_reached = if secrets_enabled {
+            match secrets_sync_once(
                 &client,
                 secrets_url.as_deref().unwrap(),
                 &secrets_file,
@@ -92,62 +105,104 @@ async fn main() {
             )
             .await
             {
-                tracing::error!("Secrets sync error: {}", e);
+                Ok(reached) => reached,
+                Err(e) => {
+                    tracing::error!("Secrets sync error: {}", e);
+                    true
+                }
             }
-        }
-        tokio::time::sleep(Duration::from_secs(interval_secs)).await;
+        } else {
+            true
+        };
+
+        let sleep_secs = if whitelist_reached && secrets_reached {
+            if failures > 0 {
+                tracing::info!("Admin reachable again after {} failed attempt(s)", failures);
+            }
+            failures = 0;
+            interval_secs
+        } else {
+            failures += 1;
+            let which = if whitelist_reached {
+                format!("secrets url {}", secrets_url.as_deref().unwrap_or(""))
+            } else {
+                format!("whitelist url {}", url)
+            };
+            let backoff =
+                FAST_RETRY_BASE_SECS.saturating_mul(1u64 << failures.saturating_sub(1).min(20));
+            let delay = backoff.min(interval_secs);
+            // One line on the first failure and then only occasionally, so a
+            // long outage does not flood the log the way a per-attempt warning
+            // would (2 lines every few seconds, ~50k lines/day).
+            if failures == 1 {
+                tracing::warn!(
+                    "Admin unreachable ({}); retrying in {}s with backoff",
+                    which,
+                    delay
+                );
+            } else if failures % STILL_DOWN_LOG_EVERY == 0 {
+                tracing::warn!(
+                    "Admin still unreachable after {} attempt(s) ({}); retrying every ~{}s",
+                    failures,
+                    which,
+                    delay
+                );
+            }
+            delay
+        };
+        tokio::time::sleep(Duration::from_secs(sleep_secs)).await;
     }
 }
 
+/// Delay before the first retry after a failed attempt; doubles each
+/// consecutive failure, capped at WHITELIST_SYNC_INTERVAL.
+const FAST_RETRY_BASE_SECS: u64 = 2;
+/// While the admin is down, log one "still unreachable" line every N failed
+/// attempts (at the 30s cap this is roughly every 10 minutes).
+const STILL_DOWN_LOG_EVERY: u32 = 20;
+
+/// One whitelist pull. `Ok(true)` = the admin answered (whatever the status or
+/// body was); `Ok(false)` = admin unreachable, caller decides when to retry.
 async fn sync_once(
     client: &reqwest::Client,
     url: &str,
     file: &std::path::Path,
-) -> Result<(), Box<dyn std::error::Error>> {
-    match client.get(url).send().await {
-        Ok(resp) => {
-            if !resp.status().is_success() {
-                tracing::warn!(
-                    "Admin returned non-success status: {}, keeping last whitelist",
-                    resp.status()
-                );
-                return Ok(());
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let resp = match client.get(url).send().await {
+        Ok(resp) => resp,
+        Err(_) => return Ok(false),
+    };
+    if !resp.status().is_success() {
+        tracing::warn!(
+            "Admin returned non-success status: {}, keeping last whitelist",
+            resp.status()
+        );
+        return Ok(true);
+    }
+    let body = resp.bytes().await?;
+    match serde_json::from_slice::<serde_json::Value>(&body) {
+        Ok(json) => {
+            if !json.is_array() {
+                tracing::warn!("Admin response is not an array, keeping last whitelist");
+                return Ok(true);
             }
-            let body = resp.bytes().await?;
-            match serde_json::from_slice::<serde_json::Value>(&body) {
-                Ok(json) => {
-                    if !json.is_array() {
-                        tracing::warn!(
-                            "Admin response is not an array, keeping last whitelist"
-                        );
-                        return Ok(());
-                    }
-                    let tmp = file.with_extension("json.tmp");
-                    let content = serde_json::to_string_pretty(&json)?;
-                    tokio::fs::write(&tmp, content).await?;
-                    tokio::fs::rename(&tmp, file).await?;
-                    tracing::info!(
-                        "Whitelist synced: {} entries",
-                        json.as_array().map(|a| a.len()).unwrap_or(0)
-                    );
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        "Failed to parse admin JSON response: {}, keeping last whitelist",
-                        e
-                    );
-                }
-            }
+            let tmp = file.with_extension("json.tmp");
+            let content = serde_json::to_string_pretty(&json)?;
+            tokio::fs::write(&tmp, content).await?;
+            tokio::fs::rename(&tmp, file).await?;
+            tracing::info!(
+                "Whitelist synced: {} entries",
+                json.as_array().map(|a| a.len()).unwrap_or(0)
+            );
         }
         Err(e) => {
             tracing::warn!(
-                "Failed to reach admin at {}: {}, keeping last whitelist",
-                url,
+                "Failed to parse admin JSON response: {}, keeping last whitelist",
                 e
             );
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 #[derive(serde::Deserialize)]
@@ -156,12 +211,14 @@ struct AgentSecretsResponse {
     ciphertext: String,
 }
 
+/// One guest-secrets pull. Same reachability contract as `sync_once`:
+/// `Ok(false)` = admin unreachable, everything else means the admin answered.
 async fn secrets_sync_once(
     client: &reqwest::Client,
     url: &str,
     file: &std::path::Path,
     secret: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let body = "{}";
     let mut mac = HmacSha256::new_from_slice(secret.as_bytes())?;
     mac.update(body.as_bytes());
@@ -180,24 +237,21 @@ async fn secrets_sync_once(
         .await
     {
         Ok(r) => r,
-        Err(e) => {
-            tracing::warn!("Failed to reach admin at {}: {}, keeping last secrets", url, e);
-            return Ok(());
-        }
+        Err(_) => return Ok(false),
     };
     if !resp.status().is_success() {
         tracing::warn!(
             "Admin secrets sync returned non-success status: {}, keeping last secrets",
             resp.status()
         );
-        return Ok(());
+        return Ok(true);
     }
 
     let enc: AgentSecretsResponse = match resp.json().await {
         Ok(v) => v,
         Err(e) => {
             tracing::warn!("Bad secrets response shape: {}, keeping last secrets", e);
-            return Ok(());
+            return Ok(true);
         }
     };
 
@@ -235,5 +289,5 @@ async fn secrets_sync_once(
     tokio::fs::write(&tmp, serde_json::to_string_pretty(&json)?).await?;
     tokio::fs::rename(&tmp, file).await?;
     tracing::info!("Secrets synced: {} active entries", count);
-    Ok(())
+    Ok(true)
 }

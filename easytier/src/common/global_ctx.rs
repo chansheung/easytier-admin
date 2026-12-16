@@ -27,6 +27,12 @@ use super::{
 
 pub type NetworkIdentity = crate::common::config::NetworkIdentity;
 
+/// How often the core re-reads EXTRA_SECRETS_FILE. Short on purpose: the file
+/// is rewritten a few seconds after a (re)start by the sync chain, so this
+/// bounds the guest-identity blind window after a restart (the identity set is
+/// only bumped when the file content actually changes).
+pub const EXTRA_SECRETS_POLL_SECS: u64 = 2;
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum GlobalCtxEvent {
     TunDeviceReady(String),
@@ -745,6 +751,63 @@ pub mod tests {
         global_ctx.block_peer(43);
         let _ = global_ctx.load_ip_whitelist();
         assert!(global_ctx.is_peer_blocked(43));
+    }
+
+    #[tokio::test]
+    async fn test_extra_identities_load_before_first_reload() {
+        // Regression for the restart blind window: the startup path must load
+        // the guest secret file synchronously (Instance::new calls this right
+        // after set_extra_secrets_file), not wait for the 30s reload loop.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("extra_secrets.json");
+        std::fs::write(
+            &file,
+            r#"[{"secret":"guest-a","expires_at":null},{"secret":"","expires_at":null}]"#,
+        )
+        .unwrap();
+
+        let config = TomlConfigLoader::default();
+        config.set_network_identity(NetworkIdentity::new(
+            "test-net".to_string(),
+            "main".to_string(),
+        ));
+        let global_ctx = GlobalCtx::new(config);
+        global_ctx.set_extra_secrets_file(file.to_str().unwrap().to_string());
+
+        let guest = NetworkIdentity::new("test-net".to_string(), "guest-a".to_string());
+        let stranger = NetworkIdentity::new("test-net".to_string(), "guest-b".to_string());
+
+        // not loaded yet: only the primary identity passes
+        assert!(global_ctx.is_valid_network_identity(&global_ctx.get_network_identity()));
+        assert!(!global_ctx.is_valid_network_identity(&guest));
+
+        // the startup load: guest accepted, empty-secret row skipped, others rejected
+        global_ctx.load_extra_identities_from_json();
+        assert!(global_ctx.is_valid_network_identity(&guest));
+        assert!(!global_ctx.is_valid_network_identity(&stranger));
+        assert_eq!(
+            global_ctx.get_extra_secret_strings(),
+            vec!["guest-a".to_string()]
+        );
+        assert_eq!(global_ctx.index_of_extra_identity(&guest), Some(0));
+
+        // the sync daemon writing an empty list (all revoked) must take effect
+        std::fs::write(&file, "[]").unwrap();
+        global_ctx.load_extra_identities_from_json();
+        assert!(!global_ctx.is_valid_network_identity(&guest));
+        assert!(global_ctx.get_extra_secret_strings().is_empty());
+
+        // a missing or malformed file must not panic and must keep the last set
+        std::fs::write(&file, "[{\"secret\":\"guest-c\"}]").unwrap();
+        global_ctx.load_extra_identities_from_json();
+        let guest_c = NetworkIdentity::new("test-net".to_string(), "guest-c".to_string());
+        assert!(global_ctx.is_valid_network_identity(&guest_c));
+        std::fs::write(&file, "not json").unwrap();
+        global_ctx.load_extra_identities_from_json();
+        assert!(global_ctx.is_valid_network_identity(&guest_c));
+        std::fs::remove_file(&file).unwrap();
+        global_ctx.load_extra_identities_from_json();
+        assert!(global_ctx.is_valid_network_identity(&guest_c));
     }
 
     pub fn get_mock_global_ctx_with_network(

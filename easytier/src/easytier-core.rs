@@ -1163,10 +1163,15 @@ async fn run_main(cli: Cli) -> anyhow::Result<()> {
         let global_ctx = Arc::new(GlobalCtx::new(config));
         if let Ok(secrets_file) = std::env::var("EXTRA_SECRETS_FILE") {
             global_ctx.set_extra_secrets_file(secrets_file);
+            // Same startup load + short poll as Instance::new (no-tun path).
+            global_ctx.load_extra_identities_from_json();
             let ctx = global_ctx.clone();
             tokio::spawn(async move {
                 loop {
-                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    tokio::time::sleep(std::time::Duration::from_secs(
+                        easytier::common::global_ctx::EXTRA_SECRETS_POLL_SECS,
+                    ))
+                    .await;
                     ctx.load_extra_identities_from_json();
                 }
             });

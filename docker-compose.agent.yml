@@ -8,6 +8,15 @@ services:
     container_name: easytier-agent
     restart: unless-stopped
     network_mode: host
+    # core 日志只记 WARN 及以上（默认 info 时 6 小时写 89 MB）；同步守护进程
+    # 的 info 保留，便于确认"Whitelist synced / Secrets synced"仍在工作；全局
+    # error 兜底让第三方库（quinn/rustls/tokio 等）的 error 仍能输出。
+    # json-file 默认不轮转，这里与 build-and-run.sh 一致：单文件 1g、最多 3 份。
+    logging:
+      driver: json-file
+      options:
+        max-size: "1g"
+        max-file: "3"
     cap_add:
       - NET_ADMIN
     devices:
@@ -19,7 +28,7 @@ services:
       - WHITELIST_SYNC_URL=http://<admin-virtual-ip>:11211/api/v1/public/whitelist.json
       - IP_WHITELIST_FILE=/data/ip_whitelist.json
       - WHITELIST_SYNC_INTERVAL=30
-      - RUST_LOG=info
+      - RUST_LOG=error,easytier=warn,easytier_whitelist_sync=info
       - TZ=Asia/Shanghai
       - ADMIN_API_URL=http://10.0.10.1:11211
       - TRAFFIC_REPORT_SECRET=${TRAFFIC_REPORT_SECRET:-easytier-admin-secret-change-me}

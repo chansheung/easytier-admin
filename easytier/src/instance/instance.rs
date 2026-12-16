@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 use crate::common::acl_processor::AclRuleBuilder;
 use crate::common::config::ConfigLoader;
 use crate::common::error::Error;
-use crate::common::global_ctx::{ArcGlobalCtx, GlobalCtx, GlobalCtxEvent};
+use crate::common::global_ctx::{ArcGlobalCtx, GlobalCtx, GlobalCtxEvent, EXTRA_SECRETS_POLL_SECS};
 use crate::common::scoped_task::ScopedTask;
 use crate::common::PeerId;
 use crate::connector::direct::DirectConnectorManager;
@@ -428,10 +428,19 @@ impl Instance {
 
         if let Ok(secrets_file) = std::env::var("EXTRA_SECRETS_FILE") {
             global_ctx.set_extra_secrets_file(secrets_file);
+            // Load once synchronously, then poll every EXTRA_SECRETS_POLL_SECS.
+            // The file lives in the container's /tmp and is (re)written by the
+            // sync daemon a few seconds after start, so a 30s first reload left
+            // a blind window after every restart in which guest identities were
+            // rejected ("network identity not match") and guest packets failed
+            // to decrypt. Reading a ~1KB JSON every 2s is negligible and the
+            // identity set only bumps its version when the content changes.
+            global_ctx.load_extra_identities_from_json();
             let ctx = global_ctx.clone();
             tokio::spawn(async move {
                 loop {
-                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    tokio::time::sleep(std::time::Duration::from_secs(EXTRA_SECRETS_POLL_SECS))
+                        .await;
                     ctx.load_extra_identities_from_json();
                 }
             });
