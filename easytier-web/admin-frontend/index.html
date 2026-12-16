@@ -602,6 +602,7 @@ th.num, td.num {
           <thead>
             <tr>
               <th>IP 地址</th>
+              <th>备注</th>
               <th>周期</th>
               <th>限额</th>
               <th>状态</th>
@@ -609,7 +610,7 @@ th.num, td.num {
             </tr>
           </thead>
           <tbody id="traffic-quota-body">
-            <tr class="loading-row"><td colspan="5"><div class="spinner"></div></td></tr>
+            <tr class="loading-row"><td colspan="6"><div class="spinner"></div></td></tr>
           </tbody>
         </table>
       </div>
@@ -660,7 +661,7 @@ th.num, td.num {
         <table>
           <thead>
             <tr>
-              <th>名称</th>
+              <th>备注</th>
               <th>密钥</th>
               <th>过期时间</th>
               <th>状态</th>
@@ -776,7 +777,7 @@ th.num, td.num {
   <div class="modal">
     <h3>签发临时访客密钥</h3>
     <div class="form-group">
-      <label>名称</label>
+      <label>备注</label>
       <input type="text" id="secret-name" placeholder="如：张三-手机">
     </div>
     <div class="form-group">
@@ -1232,23 +1233,25 @@ th.num, td.num {
 
   function loadTrafficQuotas() {
     var tbody = $("#traffic-quota-body");
-    tbody.innerHTML = '<tr class="loading-row"><td colspan="5"><div class="spinner"></div></td></tr>';
+    tbody.innerHTML = '<tr class="loading-row"><td colspan="6"><div class="spinner"></div></td></tr>';
     api("GET", "/api/v1/admin/traffic/quotas")
       .then(function(data) {
         var quotas = data.quotas || [];
         if (!Array.isArray(quotas) || quotas.length === 0) {
-          tbody.innerHTML = '<tr><td colspan="5" class="empty-state">暂无配额配置，点击「添加配额」创建</td></tr>';
+          tbody.innerHTML = '<tr><td colspan="6" class="empty-state">暂无配额配置，点击「添加配额」创建</td></tr>';
           return;
         }
         quotas.sort(function(a, b) { return ipCompare(a.ip, b.ip); });
         var html = "";
         quotas.forEach(function(q) {
+          var commentLabel = q.comment || q.hostname || "—";
           var statusHtml = q.enabled
             ? '<span class="badge badge-green">启用</span>'
             : '<span class="badge badge-red">禁用</span>';
           var actionHtml = '<button class="btn btn-sm btn-danger" data-action="delete-traffic-quota" data-qid="' + escapeHtml(q.id) + '">删除</button>';
           html += "<tr>"
             + '<td class="mono">' + escapeHtml(q.ip) + "</td>"
+            + "<td>" + escapeHtml(commentLabel) + "</td>"
             + "<td>" + (PERIOD_LABELS[q.period_type] || escapeHtml(q.period_type)) + "</td>"
             + "<td>" + formatBytes(q.limit_bytes) + "</td>"
             + "<td>" + statusHtml + "</td>"
@@ -1258,7 +1261,7 @@ th.num, td.num {
         tbody.innerHTML = html;
       })
       .catch(function(err) {
-        tbody.innerHTML = '<tr><td colspan="5" class="empty-state">' + escapeHtml(err.message) + '</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="6" class="empty-state">' + escapeHtml(err.message) + '</td></tr>';
       });
   }
 
@@ -1458,7 +1461,7 @@ th.num, td.num {
 
   $("#secret-submit").addEventListener("click", function() {
     var name = $("#secret-name").value.trim();
-    if (!name) { toast("请输入名称", "error"); $("#secret-name").focus(); return; }
+    if (!name) { toast("请输入备注", "error"); $("#secret-name").focus(); return; }
     var ip = $("#secret-ip").value.trim();
     var hoursRaw = $("#secret-hours").value.trim();
     var hours = hoursRaw === "" ? -1 : parseInt(hoursRaw, 10);

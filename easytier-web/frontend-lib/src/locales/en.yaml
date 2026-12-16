@@ -273,7 +273,7 @@ web:
   secrets:
     title: Temporary Guest Secrets
     add: Issue Secret
-    name: Name
+    name: Remark
     secret: Secret
     virtual_ip: Guest Virtual IP
     max_use_hours: Valid Hours
@@ -283,7 +283,7 @@ web:
     actions: Actions
     delete: Revoke
     empty: No guest secrets issued
-    name_placeholder: Guest label (e.g. john-phone)
+    name_placeholder: Enter a remark (e.g. john-phone)
     ip_placeholder: Guest virtual IP (optional, auto whitelisted)
     active: Active
     inactive: Expired

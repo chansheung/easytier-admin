@@ -590,7 +590,25 @@ pub async fn handle_list_quotas(
     let db_conn = state.db.orm_db();
     let quotas = traffic_quota::Entity::find().all(db_conn).await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))))?;
-    Ok(Json(serde_json::json!({"quotas": quotas})))
+    // Attach the whitelist comment/hostname so the quota view can show whose
+    // device each IP is, same as the usage view does.
+    let labels = whitelist_labels(db_conn, quotas.iter().map(|q| q.ip.clone()).collect()).await;
+    let entries: Vec<serde_json::Value> = quotas
+        .into_iter()
+        .map(|q| {
+            let (comment, hostname) = labels
+                .get(&q.ip)
+                .map(|(c, h)| (c.clone(), h.clone()))
+                .unwrap_or((None, None));
+            let mut entry = serde_json::to_value(&q).unwrap_or_default();
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert("comment".to_string(), serde_json::json!(comment));
+                obj.insert("hostname".to_string(), serde_json::json!(hostname));
+            }
+            entry
+        })
+        .collect();
+    Ok(Json(serde_json::json!({"quotas": entries})))
 }
 
 pub async fn handle_set_quota(
@@ -672,6 +690,36 @@ struct UsageAgg {
     last_key: String,
 }
 
+/// Whitelist comment/hostname labels keyed by IP, shared by the usage and
+/// quota views so each can show whose device an IP is. Duplicate whitelist
+/// rows per IP may exist; prefer a non-empty comment, then hostname.
+/// Whitelist lookup failures degrade to empty labels (both callers only
+/// enrich display fields).
+async fn whitelist_labels(
+    db_conn: &sea_orm::DatabaseConnection,
+    ips: Vec<String>,
+) -> HashMap<String, (Option<String>, Option<String>)> {
+    let mut labels: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
+    if ips.is_empty() {
+        return labels;
+    }
+    let wl_rows = ip_whitelist::Entity::find()
+        .filter(ip_whitelist::Column::Ip.is_in(ips))
+        .all(db_conn)
+        .await
+        .unwrap_or_default();
+    for w in wl_rows {
+        let e = labels.entry(w.ip).or_insert((None, None));
+        if e.0.is_none() && w.comment.as_deref().map_or(false, |c| !c.is_empty()) {
+            e.0 = w.comment;
+        }
+        if e.1.is_none() && w.hostname.as_deref().map_or(false, |h| !h.is_empty()) {
+            e.1 = w.hostname;
+        }
+    }
+    labels
+}
+
 /// Per-IP usage totals over an arbitrary [start, end] window of hours.
 pub async fn handle_list_usage(
     Extension(state): Extension<AdminState>,
@@ -743,25 +791,8 @@ pub async fn handle_list_usage(
     });
 
     // Attach the whitelist comment/hostname so the usage view can show whose
-    // device each IP is. Duplicate whitelist rows per IP may exist; prefer a
-    // non-empty comment, then hostname.
-    let mut labels: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
-    if !rows.is_empty() {
-        let ips: Vec<String> = rows.iter().map(|r| r.ip.clone()).collect();
-        let wl_rows = ip_whitelist::Entity::find()
-            .filter(ip_whitelist::Column::Ip.is_in(ips))
-            .all(db_conn).await
-            .unwrap_or_default();
-        for w in wl_rows {
-            let e = labels.entry(w.ip).or_insert((None, None));
-            if e.0.is_none() && w.comment.as_deref().map_or(false, |c| !c.is_empty()) {
-                e.0 = w.comment;
-            }
-            if e.1.is_none() && w.hostname.as_deref().map_or(false, |h| !h.is_empty()) {
-                e.1 = w.hostname;
-            }
-        }
-    }
+    // device each IP is (see `whitelist_labels`).
+    let labels = whitelist_labels(db_conn, rows.iter().map(|r| r.ip.clone()).collect()).await;
 
     Ok(Json(serde_json::json!({
         "start": start,
@@ -1253,6 +1284,59 @@ mod tests {
         let usage2 = resp2.0["usage"].as_array().unwrap();
         assert_eq!(usage2.len(), 1);
         assert_eq!(usage2[0]["ip"].as_str().unwrap(), "10.0.0.5");
+    }
+
+    /// Quota entries carry the whitelist comment/hostname labels next to the
+    /// plain traffic_quota fields; IPs without a whitelist row get nulls.
+    #[tokio::test]
+    async fn test_handle_list_quotas_labels() {
+        let db = Db::memory_db().await;
+        insert_whitelist(&db, "10.0.0.5").await;
+        // Second row for the same IP carrying only a hostname: the label
+        // merge prefers a non-empty comment, then hostname, across duplicate
+        // whitelist rows (same rule as the usage view).
+        ip_whitelist::ActiveModel {
+            ip: Set("10.0.0.5".to_string()),
+            comment: Set(Some(String::new())),
+            hostname: Set(Some("pc-5".to_string())),
+            network_secret_id: Set(None),
+            created_by: Set("admin".to_string()),
+            created_at: Set(chrono::Local::now().fixed_offset()),
+            ..Default::default()
+        }
+        .insert(db.orm_db())
+        .await
+        .unwrap();
+        set_quota(&db, "10.0.0.5", "day", 1000).await;
+        set_quota(&db, "10.0.0.6", "month", 2000).await; // no whitelist row
+
+        let state = make_state(db.clone());
+        let resp = handle_list_quotas(axum::Extension(state)).await.unwrap();
+        let quotas = resp.0["quotas"].as_array().unwrap();
+        assert_eq!(quotas.len(), 2, "unexpected rows: {:?}", quotas);
+
+        let q5 = quotas
+            .iter()
+            .find(|q| q["ip"].as_str() == Some("10.0.0.5"))
+            .unwrap();
+        assert_eq!(q5["comment"].as_str().unwrap(), "comment-10.0.0.5");
+        assert_eq!(q5["hostname"].as_str().unwrap(), "pc-5");
+        // the traffic_quota fields stay intact alongside the new labels
+        assert_eq!(q5["period_type"].as_str().unwrap(), "day");
+        assert_eq!(q5["limit_bytes"].as_i64().unwrap(), 1000);
+        assert_eq!(q5["enabled"].as_bool().unwrap(), true);
+        assert!(q5["id"].as_i64().is_some());
+        assert!(q5["created_at"].is_string());
+        assert!(q5["updated_at"].is_string());
+
+        let q6 = quotas
+            .iter()
+            .find(|q| q["ip"].as_str() == Some("10.0.0.6"))
+            .unwrap();
+        assert!(q6["comment"].is_null());
+        assert!(q6["hostname"].is_null());
+        assert_eq!(q6["period_type"].as_str().unwrap(), "month");
+        assert_eq!(q6["limit_bytes"].as_i64().unwrap(), 2000);
     }
 
     /// End-to-end through the real report handler: HMAC verification, usage

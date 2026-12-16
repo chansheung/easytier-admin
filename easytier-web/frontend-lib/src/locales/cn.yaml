@@ -287,7 +287,7 @@ web:
   secrets:
     title: 临时访客密钥
     add: 签发密钥
-    name: 名称
+    name: 备注
     secret: 密钥
     virtual_ip: 访客虚拟IP
     max_use_hours: 有效时长(小时)
@@ -297,7 +297,7 @@ web:
     actions: 操作
     delete: 吊销
     empty: 暂未签发任何访客密钥
-    name_placeholder: 访客标识（如 张三-手机）
+    name_placeholder: 输入备注（如 张三-手机）
     ip_placeholder: 访客使用的虚拟IP（可选，自动加白名单）
     active: 有效
     inactive: 已失效

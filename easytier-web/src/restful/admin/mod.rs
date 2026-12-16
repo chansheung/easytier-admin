@@ -22,7 +22,7 @@ mod peers;
 mod whitelist_export;
 mod agent;
 mod agent_sync;
-mod secrets;
+mod guest_secrets;
 mod traffic;
 
 pub const DEFAULT_ADMIN_USERNAME: &str = "admin";
@@ -243,10 +243,10 @@ pub fn build_router(client_mgr: Arc<ClientManager>, db: Db) -> Router<Arc<Client
         .route("/api/v1/admin/ipwhitelist/unban", post(traffic::handle_manual_unban))
         .route("/api/v1/admin/network-info", get(ipwhitelist::handle_network_info))
         .route("/api/v1/admin/audit", get(traffic::handle_list_audit))
-        .route("/api/v1/admin/secrets", get(secrets::handle_list_secrets))
-        .route("/api/v1/admin/secrets/create", post(secrets::handle_create_secret))
-        .route("/api/v1/admin/secrets/delete", post(secrets::handle_delete_secret))
-        .route("/api/v1/admin/secrets/clean_expired", post(secrets::handle_clean_expired_secrets))
+        .route("/api/v1/admin/secrets", get(guest_secrets::handle_list_secrets))
+        .route("/api/v1/admin/secrets/create", post(guest_secrets::handle_create_secret))
+        .route("/api/v1/admin/secrets/delete", post(guest_secrets::handle_delete_secret))
+        .route("/api/v1/admin/secrets/clean_expired", post(guest_secrets::handle_clean_expired_secrets))
         .route("/api/v1/admin/ipwhitelist/client-config", get(ipwhitelist::handle_client_config))
         .route_layer(middleware::from_fn(auth_middleware));
 
