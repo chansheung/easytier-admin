@@ -28,18 +28,47 @@ if [ -f "$CORE_CONFIG" ]; then
         cut -d'/' -f1)
     HOSTNAME_VAL=$(hostname 2>/dev/null || echo "admin")
     if [ -n "$ADMIN_IP" ]; then
-        EXISTING=$(sqlite3 "$DB_PATH" "SELECT hostname FROM ip_whitelist WHERE ip='$ADMIN_IP' LIMIT 1;" 2>/dev/null)
-        if [ -n "$EXISTING" ]; then
-            echo "[entrypoint] admin IP $ADMIN_IP already in whitelist (hostname=$EXISTING), skipping insert"
+        # ip_whitelist is created by easytier-admin's migrations, which run
+        # shortly after the background process above starts. On a fresh DB the
+        # insert below raced the table creation, failed silently, and left the
+        # admin's own IP out of the whitelist (agents got kicked after sync).
+        # Wait for the table first — bounded retry, same style as the
+        # accept_local loop below.
+        WL_READY=0
+        for i in $(seq 1 30); do
+            if sqlite3 "$DB_PATH" "SELECT 1 FROM ip_whitelist LIMIT 1;" >/dev/null 2>&1; then
+                WL_READY=1
+                break
+            fi
+            sleep 1
+        done
+        if [ "$WL_READY" != "1" ]; then
+            echo "[entrypoint] warning: ip_whitelist not created within 30s, cannot add admin self $ADMIN_IP" >&2
         else
-            echo "[entrypoint] auto-adding admin self ($ADMIN_IP) to whitelist with hostname=$HOSTNAME_VAL"
+            EXISTING=$(sqlite3 "$DB_PATH" "SELECT hostname FROM ip_whitelist WHERE ip='$ADMIN_IP' LIMIT 1;" 2>/dev/null)
+            if [ -n "$EXISTING" ]; then
+                echo "[entrypoint] admin IP $ADMIN_IP already in whitelist (hostname=$EXISTING), skipping insert"
+            else
+                echo "[entrypoint] auto-adding admin self ($ADMIN_IP) to whitelist with hostname=$HOSTNAME_VAL"
+                # Retry a few times (e.g. transient "database is locked" while
+                # the admin finishes its migrations), then verify the row
+                # landed instead of swallowing errors like the old one-shot.
+                for i in $(seq 1 5); do
+                    sqlite3 "$DB_PATH" \
+                        "INSERT OR IGNORE INTO ip_whitelist (ip, hostname, comment, created_by, created_at) VALUES ('$ADMIN_IP', '$HOSTNAME_VAL', 'auto', 'entrypoint', datetime('now'))" && break
+                    sleep 1
+                done
+                ROW=$(sqlite3 "$DB_PATH" "SELECT 1 FROM ip_whitelist WHERE ip='$ADMIN_IP' LIMIT 1;" 2>/dev/null)
+                if [ "$ROW" = "1" ]; then
+                    echo "[entrypoint] admin self $ADMIN_IP added to whitelist"
+                else
+                    echo "[entrypoint] warning: failed to add admin self $ADMIN_IP to whitelist" >&2
+                fi
+            fi
             sqlite3 "$DB_PATH" \
-                "INSERT OR IGNORE INTO ip_whitelist (ip, hostname, comment, created_by, created_at) VALUES ('$ADMIN_IP', '$HOSTNAME_VAL', 'auto', 'entrypoint', datetime('now'))" \
+                "UPDATE ip_whitelist SET hostname='$HOSTNAME_VAL' WHERE ip='$ADMIN_IP' AND hostname IS NULL" \
                 2>/dev/null || true
         fi
-        sqlite3 "$DB_PATH" \
-            "UPDATE ip_whitelist SET hostname='$HOSTNAME_VAL' WHERE ip='$ADMIN_IP' AND hostname IS NULL" \
-            2>/dev/null || true
     fi
 fi
 
