@@ -56,12 +56,25 @@ async fn main() {
     let secrets_enabled =
         secrets_url.is_some() && sync_secret.as_deref().map(|s| !s.is_empty()).unwrap_or(false);
 
+    // The agent's own virtual IP (exported by agent-entrypoint.sh from
+    // core.toml) goes into the HMAC-covered request body so the admin can
+    // hand out only the guest keys scoped to this agent. Without it the admin
+    // falls back to network-wide keys only, so say so once up front instead
+    // of leaving "scoped guests cannot connect" as a mystery.
+    let agent_ip = std::env::var("AGENT_VIRTUAL_IP").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    if secrets_enabled && agent_ip.is_none() {
+        tracing::warn!(
+            "AGENT_VIRTUAL_IP not set; this agent will only receive network-wide guest keys (agent-scoped keys are withheld)"
+        );
+    }
+
     tracing::info!(
-        "whitelist-sync-daemon starting: url={}, file={:?}, interval={}s, secrets_sync={}",
+        "whitelist-sync-daemon starting: url={}, file={:?}, interval={}s, secrets_sync={}, agent_ip={}",
         url,
         file,
         interval_secs,
-        if secrets_enabled { "on" } else { "off" }
+        if secrets_enabled { "on" } else { "off" },
+        agent_ip.as_deref().unwrap_or("<unset>")
     );
 
     // 10s bounds the whole request including the response body; the connect
@@ -102,6 +115,7 @@ async fn main() {
                 secrets_url.as_deref().unwrap(),
                 &secrets_file,
                 sync_secret.as_deref().unwrap(),
+                agent_ip.as_deref(),
             )
             .await
             {
@@ -213,13 +227,25 @@ struct AgentSecretsResponse {
 
 /// One guest-secrets pull. Same reachability contract as `sync_once`:
 /// `Ok(false)` = admin unreachable, everything else means the admin answered.
+///
+/// `agent_ip` (this agent's virtual IPv4) is placed inside the signed body;
+/// the admin uses it to filter the key set. `None` sends `{}`, which the admin
+/// answers with network-wide keys only.
+fn secrets_request_body(agent_ip: Option<&str>) -> String {
+    match agent_ip {
+        Some(ip) => serde_json::json!({ "agent_ip": ip }).to_string(),
+        None => "{}".to_string(),
+    }
+}
+
 async fn secrets_sync_once(
     client: &reqwest::Client,
     url: &str,
     file: &std::path::Path,
     secret: &str,
+    agent_ip: Option<&str>,
 ) -> anyhow::Result<bool> {
-    let body = "{}";
+    let body = secrets_request_body(agent_ip);
     let mut mac = HmacSha256::new_from_slice(secret.as_bytes())?;
     mac.update(body.as_bytes());
     let sig: String = mac
@@ -290,4 +316,18 @@ async fn secrets_sync_once(
     tokio::fs::rename(&tmp, file).await?;
     tracing::info!("Secrets synced: {} active entries", count);
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The body is what the HMAC covers, so its exact bytes matter: an agent
+    /// that knows its IP sends it, one that does not must send exactly `{}`
+    /// (what older daemons sent, and what the admin treats as "no identity").
+    #[test]
+    fn test_secrets_request_body() {
+        assert_eq!(secrets_request_body(Some("10.0.210.2")), r#"{"agent_ip":"10.0.210.2"}"#);
+        assert_eq!(secrets_request_body(None), "{}");
+    }
 }

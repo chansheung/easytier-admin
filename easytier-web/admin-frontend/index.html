@@ -113,6 +113,37 @@ body {
   box-shadow: 0 0 0 3px rgba(26,115,232,0.15);
 }
 
+/* guest agent-scope picker: "all agents" + one checkbox per registered agent */
+.scope-box {
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius);
+  padding: 8px 12px;
+  background: #fff;
+}
+.scope-box .scope-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  padding: 4px 0;
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+.scope-box .scope-item input[type="checkbox"] {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  flex: none;
+  cursor: pointer;
+}
+.scope-box .scope-item input[type="checkbox"]:disabled { cursor: not-allowed; }
+.scope-list { margin-top: 4px; padding-top: 4px; border-top: 1px dashed var(--border-color); }
+.scope-list.disabled { opacity: 0.55; }
+.scope-hint { margin-top: 6px; font-size: 12px; color: var(--text-secondary); line-height: 1.6; }
+.scope-cell { line-height: 1.6; }
+
 .login-error {
   background: rgba(234,67,53,0.08);
   border: 1px solid rgba(234,67,53,0.2);
@@ -663,6 +694,7 @@ th.num, td.num {
             <tr>
               <th>备注</th>
               <th>密钥</th>
+              <th>允许接入的 agent</th>
               <th>过期时间</th>
               <th>状态</th>
               <th>创建者</th>
@@ -670,7 +702,7 @@ th.num, td.num {
             </tr>
           </thead>
           <tbody id="secrets-tbody">
-            <tr class="loading-row"><td colspan="6"><div class="spinner"></div></td></tr>
+            <tr class="loading-row"><td colspan="7"><div class="spinner"></div></td></tr>
           </tbody>
         </table>
       </div>
@@ -788,9 +820,40 @@ th.num, td.num {
       <label>有效时长（小时，留空长期有效）</label>
       <input type="number" id="secret-hours" placeholder="24" min="1">
     </div>
+    <div class="form-group">
+      <label>允许接入的 agent</label>
+      <div class="scope-box">
+        <label class="scope-item"><input type="checkbox" id="secret-scope-all" checked> 全部 agent（不限制）</label>
+        <div id="secret-scope-list" class="scope-list disabled"></div>
+      </div>
+      <div class="scope-hint">取消「全部 agent」后勾选具体 agent。不在范围内的 agent 不会拿到这把密钥，访客连不上它（admin 作为入口始终可达）。agent 需运行支持范围同步的版本，否则只会收到「全部 agent」的密钥。</div>
+    </div>
     <div class="modal-actions">
       <button class="btn" id="secret-cancel">取消</button>
       <button class="btn btn-primary" id="secret-submit">签发</button>
+    </div>
+  </div>
+</div>
+
+<!-- ═══════ Edit Secret Scope Modal ═══════ -->
+<div class="modal-overlay" id="secret-scope-modal">
+  <div class="modal">
+    <h3>修改允许接入的 agent</h3>
+    <div class="form-group">
+      <label>密钥备注</label>
+      <div id="secret-scope-name" class="mono" style="padding:8px;background:var(--bg-tertiary);border-radius:var(--radius)"></div>
+    </div>
+    <div class="form-group">
+      <label>允许接入的 agent</label>
+      <div class="scope-box">
+        <label class="scope-item"><input type="checkbox" id="secret-scope-edit-all" checked> 全部 agent（不限制）</label>
+        <div id="secret-scope-edit-list" class="scope-list disabled"></div>
+      </div>
+      <div class="scope-hint">保存后 agent 在下一次同步（约 30 秒）时拿到新的密钥范围，无需给访客重新签发密钥。</div>
+    </div>
+    <div class="modal-actions">
+      <button class="btn" id="secret-scope-cancel">取消</button>
+      <button class="btn btn-primary" id="secret-scope-submit">保存</button>
     </div>
   </div>
 </div>
@@ -811,7 +874,8 @@ th.num, td.num {
         在访客的官方 EasyTier 客户端中：开启「私有模式」，填入与本网络相同的
         <b>网络名称</b>、此<b>密钥</b>，节点地址填 <b>admin 公网地址</b>。
         密钥到期或吊销后，访客连接会在一分钟内自动断开，期间访客只能访问
-        admin 和 agent，无法访问其它成员设备。
+        admin 和 agent（签发时勾选了具体 agent 的，只能访问勾选的那些），
+        无法访问其它成员设备。
       </div>
     </div>
     <div class="modal-actions">
@@ -1392,6 +1456,85 @@ th.num, td.num {
   });
 
   // ── Guest Secrets ─────────────────
+  // Registered agents (virtual_ip -> entry), used to render the agent-scope
+  // picker and to show agent names next to scoped keys. Refreshed whenever
+  // the secrets tab loads; failures fall back to the previous cache.
+  var agentsByIp = {};
+  var agentsLoaded = false;
+  var secretsById = {};
+  var editingSecretId = null;
+
+  function loadAgents() {
+    return api("GET", "/api/v1/admin/agents").then(function(data) {
+      agentsByIp = {};
+      (data.agents || []).forEach(function(a) { agentsByIp[a.virtual_ip] = a; });
+      agentsLoaded = true;
+      return data.agents || [];
+    });
+  }
+
+  function agentLabel(ip) {
+    var a = agentsByIp[ip];
+    return a ? (a.name + "（" + ip + "）") : ip;
+  }
+
+  function scopeCell(list) {
+    if (!list || !list.length) return '<span class="badge badge-gray">全部 agent</span>';
+    return '<div class="scope-cell">' + list.map(function(ip) {
+      return escapeHtml(agentLabel(ip));
+    }).join("<br>") + "</div>";
+  }
+
+  // Render the "all agents" box plus one checkbox per agent. `selected` is
+  // null for "all agents", otherwise the array of agent IPs in scope. IPs in
+  // `selected` that are no longer registered agents are still listed (checked)
+  // so saving does not silently drop them.
+  function renderScopePicker(allId, listId, selected) {
+    var all = (selected === null || selected === undefined);
+    $("#" + allId).checked = all;
+    var ips = Object.keys(agentsByIp).slice().sort();
+    (selected || []).forEach(function(ip) {
+      if (ips.indexOf(ip) === -1) ips.push(ip);
+    });
+    ips.sort();
+    var html = "";
+    ips.forEach(function(ip) {
+      var on = !all && selected.indexOf(ip) !== -1;
+      html += '<label class="scope-item"><input type="checkbox" value="' + escapeHtml(ip) + '"'
+        + (on ? " checked" : "") + (all ? " disabled" : "") + '> '
+        + escapeHtml(agentLabel(ip)) + (agentsByIp[ip] || !agentsLoaded ? "" : ' <span class="badge badge-orange">未登记</span>')
+        + "</label>";
+    });
+    if (!ips.length) {
+      html = '<div class="scope-hint" style="margin:0 0 4px">尚未登记任何 agent，只能选择「全部 agent」。</div>';
+    }
+    var list = $("#" + listId);
+    list.innerHTML = html;
+    list.classList.toggle("disabled", all);
+  }
+
+  // "all agents" toggles the per-agent checkboxes on/off without losing
+  // their current tick state.
+  function bindScopePicker(allId, listId) {
+    $("#" + allId).addEventListener("change", function() {
+      var all = this.checked;
+      $("#" + listId).querySelectorAll("input[type=checkbox]").forEach(function(cb) { cb.disabled = all; });
+      $("#" + listId).classList.toggle("disabled", all);
+    });
+  }
+  bindScopePicker("secret-scope-all", "secret-scope-list");
+  bindScopePicker("secret-scope-edit-all", "secret-scope-edit-list");
+
+  // Read the picker back: null = all agents, otherwise the ticked IPs.
+  function readScopePicker(allId, listId) {
+    if ($("#" + allId).checked) return null;
+    var ips = [];
+    $("#" + listId).querySelectorAll("input[type=checkbox]").forEach(function(cb) {
+      if (cb.checked) ips.push(cb.value);
+    });
+    return ips;
+  }
+
   function secretStatusBadge(s) {
     if (!s.is_active) return statusBadge("revoked");
     if (s.expires_at && !isNaN(new Date(s.expires_at).getTime())
@@ -1403,29 +1546,39 @@ th.num, td.num {
 
   function loadSecrets() {
     var tbody = $("#secrets-tbody");
-    tbody.innerHTML = '<tr class="loading-row"><td colspan="6"><div class="spinner"></div></td></tr>';
+    tbody.innerHTML = '<tr class="loading-row"><td colspan="7"><div class="spinner"></div></td></tr>';
     api("GET", "/api/v1/admin/secrets")
       .then(function(data) {
         var list = data.secrets || [];
         if (!Array.isArray(list) || list.length === 0) {
-          tbody.innerHTML = '<tr><td colspan="6" class="empty-state">暂未签发任何访客密钥</td></tr>';
+          tbody.innerHTML = '<tr><td colspan="7" class="empty-state">暂未签发任何访客密钥</td></tr>';
           return;
         }
-        var html = "";
-        list.forEach(function(s) {
-          html += "<tr>"
-            + "<td>" + escapeHtml(s.name) + "</td>"
-            + '<td class="mono">' + escapeHtml(s.secret) + "</td>"
-            + "<td>" + (s.expires_at ? formatTime(s.expires_at) : "长期") + "</td>"
-            + "<td>" + secretStatusBadge(s) + "</td>"
-            + "<td>" + escapeHtml(s.created_by) + "</td>"
-            + '<td><button class="btn btn-sm btn-danger" data-action="revoke-secret" data-sid="' + s.id + '">吊销</button></td>'
-            + "</tr>";
-        });
-        tbody.innerHTML = html;
+        // agent names for the scope column; render with whatever cache we
+        // have, then re-render once the agent list is in.
+        var render = function() {
+          var html = "";
+          list.forEach(function(s) {
+            html += "<tr>"
+              + "<td>" + escapeHtml(s.name) + "</td>"
+              + '<td class="mono">' + escapeHtml(s.secret) + "</td>"
+              + "<td>" + scopeCell(s.allowed_agents) + "</td>"
+              + "<td>" + (s.expires_at ? formatTime(s.expires_at) : "长期") + "</td>"
+              + "<td>" + secretStatusBadge(s) + "</td>"
+              + "<td>" + escapeHtml(s.created_by) + "</td>"
+              + '<td><button class="btn btn-sm" data-action="edit-secret-scope" data-sid="' + s.id + '" title="修改允许接入的 agent">改范围</button> '
+              + '<button class="btn btn-sm btn-danger" data-action="revoke-secret" data-sid="' + s.id + '">吊销</button></td>'
+              + "</tr>";
+          });
+          tbody.innerHTML = html;
+        };
+        secretsById = {};
+        list.forEach(function(s) { secretsById[s.id] = s; });
+        render();
+        return loadAgents().then(render, function() {});
       })
       .catch(function(err) {
-        tbody.innerHTML = '<tr><td colspan="6" class="empty-state">' + escapeHtml(err.message) + '</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="7" class="empty-state">' + escapeHtml(err.message) + "</td></tr>";
       });
   }
 
@@ -1447,6 +1600,11 @@ th.num, td.num {
     $("#secret-name").value = "";
     $("#secret-ip").value = netIpPrefix;
     $("#secret-hours").value = "";
+    renderScopePicker("secret-scope-all", "secret-scope-list", null);
+    loadAgents().then(function() {
+      // re-render with the fresh agent list, keeping whatever the user ticked
+      renderScopePicker("secret-scope-all", "secret-scope-list", readScopePicker("secret-scope-all", "secret-scope-list"));
+    }, function() {});
     $("#secret-modal").classList.add("open");
     $("#secret-name").focus();
   });
@@ -1468,10 +1626,14 @@ th.num, td.num {
     if (hoursRaw !== "" && (isNaN(hours) || hours < 1)) {
       toast("有效时长需为正整数小时", "error"); $("#secret-hours").focus(); return;
     }
+    var scope = readScopePicker("secret-scope-all", "secret-scope-list");
+    if (scope !== null && scope.length === 0) {
+      toast("请至少勾选一个 agent，或选择「全部 agent」", "error"); return;
+    }
     var btn = this;
     btn.disabled = true;
     api("POST", "/api/v1/admin/secrets/create", {
-      name: name, virtual_ip: ip || null, max_use_hours: hours
+      name: name, virtual_ip: ip || null, max_use_hours: hours, allowed_agents: scope
     })
       .then(function(created) {
         $("#secret-modal").classList.remove("open");
@@ -1511,7 +1673,44 @@ th.num, td.num {
           loadSecrets();
         })
         .catch(function(err) { toast(err.message, "error"); revokeBtn.disabled = false; });
+      return;
     }
+    var scopeBtn = e.target.closest("button[data-action='edit-secret-scope']");
+    if (scopeBtn) {
+      editingSecretId = parseInt(scopeBtn.getAttribute("data-sid"), 10);
+      var s = secretsById[editingSecretId] || {};
+      $("#secret-scope-name").textContent = s.name || ("#" + editingSecretId);
+      renderScopePicker("secret-scope-edit-all", "secret-scope-edit-list", s.allowed_agents || null);
+      loadAgents().then(function() {
+        renderScopePicker("secret-scope-edit-all", "secret-scope-edit-list", readScopePicker("secret-scope-edit-all", "secret-scope-edit-list"));
+      }, function() {});
+      $("#secret-scope-modal").classList.add("open");
+    }
+  });
+
+  $("#secret-scope-cancel").addEventListener("click", function() {
+    $("#secret-scope-modal").classList.remove("open");
+  });
+
+  $("#secret-scope-modal").addEventListener("click", function(e) {
+    if (e.target === this) this.classList.remove("open");
+  });
+
+  $("#secret-scope-submit").addEventListener("click", function() {
+    var scope = readScopePicker("secret-scope-edit-all", "secret-scope-edit-list");
+    if (scope !== null && scope.length === 0) {
+      toast("请至少勾选一个 agent，或选择「全部 agent」", "error"); return;
+    }
+    var btn = this;
+    btn.disabled = true;
+    api("POST", "/api/v1/admin/secrets/scope", { id: editingSecretId, allowed_agents: scope })
+      .then(function() {
+        $("#secret-scope-modal").classList.remove("open");
+        toast("范围已更新，agent 下次同步（约 30 秒）后生效", "success");
+        loadSecrets();
+      })
+      .catch(function(err) { toast(err.message, "error"); })
+      .finally(function() { btn.disabled = false; });
   });
 
   // ── Init ───────────────────────────

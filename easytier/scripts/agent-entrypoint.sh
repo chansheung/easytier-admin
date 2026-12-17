@@ -25,15 +25,26 @@ fi
 # 后续 sync-daemon 会用 admin 真实白名单覆盖此默认值。
 DEFAULT_WHITELIST_IPS="${WHITELIST_DEFAULT_IPS:-}"
 
-if [ -z "$DEFAULT_WHITELIST_IPS" ] && [ -f "$CORE_CONFIG" ]; then
+# 本机虚拟 IP：既用于推算 admin 默认 IP，也导出给 sync-daemon，让它拉访客
+# 密钥时在签名体内上报身份，admin 只下发范围包含本机的密钥。允许外部显式
+# 指定（AGENT_VIRTUAL_IP）覆盖自动探测。
+AGENT_IP=""
+if [ -f "$CORE_CONFIG" ]; then
     AGENT_IP=$(grep -E '^[[:space:]]*ipv4[[:space:]]*=' "$CORE_CONFIG" | \
         sed -E 's/^[[:space:]]*ipv4[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/' | \
         cut -d'/' -f1)
-    if [ -n "$AGENT_IP" ]; then
-        DEFAULT_ADMIN_IP=$(echo "$AGENT_IP" | awk -F. '{print $1"."$2"."$3".1"}')
-        DEFAULT_WHITELIST_IPS="$DEFAULT_ADMIN_IP"
-        echo "[agent] auto-detected admin IP from core.toml: $DEFAULT_ADMIN_IP (agent=$AGENT_IP)"
-    fi
+fi
+export AGENT_VIRTUAL_IP="${AGENT_VIRTUAL_IP:-$AGENT_IP}"
+if [ -n "$AGENT_VIRTUAL_IP" ]; then
+    echo "[agent] agent virtual ip: $AGENT_VIRTUAL_IP"
+else
+    echo "[agent] WARNING: could not determine this agent's virtual ip from $CORE_CONFIG; admin will withhold agent-scoped guest keys"
+fi
+
+if [ -z "$DEFAULT_WHITELIST_IPS" ] && [ -n "$AGENT_IP" ]; then
+    DEFAULT_ADMIN_IP=$(echo "$AGENT_IP" | awk -F. '{print $1"."$2"."$3".1"}')
+    DEFAULT_WHITELIST_IPS="$DEFAULT_ADMIN_IP"
+    echo "[agent] auto-detected admin IP from core.toml: $DEFAULT_ADMIN_IP (agent=$AGENT_IP)"
 fi
 
 if [ ! -f "$IP_WHITELIST_FILE" ] && [ -n "$DEFAULT_WHITELIST_IPS" ]; then

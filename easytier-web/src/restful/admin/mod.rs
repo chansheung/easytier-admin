@@ -246,6 +246,7 @@ pub fn build_router(client_mgr: Arc<ClientManager>, db: Db) -> Router<Arc<Client
         .route("/api/v1/admin/secrets", get(guest_secrets::handle_list_secrets))
         .route("/api/v1/admin/secrets/create", post(guest_secrets::handle_create_secret))
         .route("/api/v1/admin/secrets/delete", post(guest_secrets::handle_delete_secret))
+        .route("/api/v1/admin/secrets/scope", post(guest_secrets::handle_update_secret_scope))
         .route("/api/v1/admin/secrets/clean_expired", post(guest_secrets::handle_clean_expired_secrets))
         .route("/api/v1/admin/ipwhitelist/client-config", get(ipwhitelist::handle_client_config))
         .route_layer(middleware::from_fn(auth_middleware));
