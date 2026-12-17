@@ -421,6 +421,26 @@ th.num, td.num {
   font-variant-numeric: tabular-nums;
 }
 
+/* traffic quota usage bar (「限额 / 用量」column): bar + right-side text, sub line below */
+.quota-cell { display: flex; align-items: center; gap: 8px; max-width: 100%; }
+.quota-zone { position: relative; flex: 1 1 auto; min-width: 80px; max-width: 300px; height: 8px; }
+.quota-bar {
+  position: absolute;
+  inset: 0;
+  background: var(--bg-tertiary);
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+  overflow: hidden;
+  display: flex;
+}
+.quota-fill { height: 100%; flex: 0 0 auto; border-radius: 3px 0 0 3px; }
+.quota-fill-blue { background: var(--accent-blue); }
+.quota-fill-red { background: var(--accent-red); }
+.quota-text { flex: 0 0 auto; font-variant-numeric: tabular-nums; color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; }
+.quota-text b { color: var(--text-primary); font-weight: 600; }
+.quota-text b.bad, .quota-sub b.bad { color: var(--accent-red); }
+.quota-sub { margin-top: 3px; font-size: 11px; color: var(--text-muted); white-space: nowrap; }
+
 /* ── Modal ─────────────────────────────── */
 .modal-overlay {
   display: none;
@@ -635,7 +655,7 @@ th.num, td.num {
               <th>IP 地址</th>
               <th>备注</th>
               <th>周期</th>
-              <th>限额</th>
+              <th>限额 / 用量</th>
               <th>状态</th>
               <th>操作</th>
             </tr>
@@ -1295,6 +1315,140 @@ th.num, td.num {
     return (bytes / Math.pow(1024, i)).toFixed(2) + " " + units[i];
   }
 
+  // ── Quota usage cell (「限额 / 用量」column) ─────────────
+  // RFC3339 (seconds precision, explicit offset) -> epoch ms, NaN when unparsable.
+  function quotaTimeMs(v) {
+    return (typeof v === "string" && v !== "") ? Date.parse(v) : NaN;
+  }
+
+  // Response-wide "now": server_time shields the remaining-time math from
+  // browser clock skew; falls back to Date.now() when missing/unparsable.
+  function quotaNowMs(serverTime) {
+    var ms = quotaTimeMs(serverTime);
+    return isNaN(ms) ? Date.now() : ms;
+  }
+
+  // Per-row usage facts from the new quota fields. Returns null when any of
+  // them is missing or invalid (non-number, limit <= 0, unparsable time) so
+  // the row falls back to the legacy plain-text cell and badges.
+  function quotaUsageInfo(q, nowMs) {
+    var used = q.used_bytes;
+    var limit = q.limit_bytes;
+    if (typeof used !== "number" || !isFinite(used) || used < 0) return null;
+    if (typeof limit !== "number" || !isFinite(limit) || limit <= 0) return null;
+    var startMs = quotaTimeMs(q.period_start);
+    var endMs = quotaTimeMs(q.period_end);
+    if (isNaN(startMs) || isNaN(endMs)) return null;
+    var pct = used / limit * 100;
+    return {
+      used: used,
+      limit: limit,
+      pct: pct,
+      over: used > limit,
+      atLimit: used === limit,
+      startMs: startMs,
+      endMs: endMs,
+      remainMs: Math.max(0, endMs - nowMs)
+    };
+  }
+
+  // "14 天 3 小时" / "3 小时 23 分" / "23 分钟" / "不足 1 分钟"
+  function quotaDurationText(ms) {
+    var mins = Math.floor(ms / 60000);
+    if (mins < 1) return "不足 1 分钟";
+    if (mins < 60) return mins + " 分钟";
+    var hours = Math.floor(mins / 60), rm = mins % 60;
+    if (hours < 24) return hours + " 小时" + (rm ? " " + rm + " 分" : "");
+    var days = Math.floor(hours / 24), rh = hours % 24;
+    return days + " 天" + (rh ? " " + rh + " 小时" : "");
+  }
+
+  var quotaResetFmt = null;
+  // Reset moment, formatted in Asia/Shanghai like the rest of the page:
+  // hour -> "本轮 HH:MM 重置"; other periods -> "MM-DD HH:MM 重置".
+  function quotaResetLabel(endMs, periodType) {
+    if (!quotaResetFmt) {
+      quotaResetFmt = new Intl.DateTimeFormat("zh-CN", {
+        timeZone: "Asia/Shanghai",
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        hourCycle: "h23"
+      });
+    }
+    var parts = {};
+    quotaResetFmt.formatToParts(new Date(endMs)).forEach(function(p) {
+      if (p.type !== "literal") parts[p.type] = p.value;
+    });
+    var hm = parts.hour + ":" + parts.minute;
+    if (periodType === "hour") return "本轮 " + hm + " 重置";
+    return parts.month + "-" + parts.day + " " + hm + " 重置";
+  }
+
+  // Cell html for the「限额 / 用量」column; info === null -> legacy plain text.
+  function quotaCellHtml(q, info, nowMs) {
+    if (!info) return formatBytes(q.limit_bytes);
+    var pctInt = Math.round(info.pct);
+    var width = Math.min(info.pct, 100);
+    var red = info.over || info.atLimit;
+    // Not at/over the limit: cap the rounded display at 99% so 99.5%–99.9%
+    // of the quota cannot render a blue "100%" while red only starts at the
+    // limit; the bar width above stays proportional and unclamped by this.
+    if (!red && pctInt >= 100) pctInt = 99;
+    var reset = quotaResetLabel(info.endMs, q.period_type);
+    var remainText = quotaDurationText(info.remainMs);
+    var sub;
+    if (info.over) {
+      sub = '已超 <b class="bad">' + formatBytes(info.used - info.limit) + "</b> · " + reset;
+    } else if (info.atLimit) {
+      sub = "已达限额 · " + reset;
+    } else {
+      sub = "剩 " + remainText + " · " + reset;
+    }
+    var span = info.endMs - info.startMs;
+    var elapsed = span > 0 ? (nowMs - info.startMs) / span : 1;
+    elapsed = Math.max(0, Math.min(1, elapsed));
+    var title = "已用 " + formatBytes(info.used) + " / 限额 " + formatBytes(info.limit)
+      + "（" + pctInt + "%）· 周期已过 " + Math.round(elapsed * 100) + "% · 剩 " + remainText
+      + " · " + reset;
+    return '<div class="quota-cell">'
+      + '<div class="quota-zone" title="' + escapeHtml(title) + '">'
+      + '<div class="quota-bar"><div class="quota-fill '
+      + (red ? "quota-fill-red" : "quota-fill-blue")
+      + '" style="width:' + width.toFixed(1) + '%"></div></div>'
+      + "</div>"
+      + '<span class="quota-text">' + formatBytes(info.used) + " / " + formatBytes(info.limit)
+      + " · <b" + (red ? ' class="bad"' : "") + ">" + pctInt + "%</b></span>"
+      + "</div>"
+      + '<div class="quota-sub">' + sub + "</div>";
+  }
+
+  // Status badges: the IP-level ban flag wins over enabled/disabled. `banned`
+  // is a whitelist-level fact independent of the usage fields' validity, so it
+  // is shown even on rows that fell back to the legacy display (old backends
+  // never send `banned` and keep the legacy badges); rows over their quota add
+  // an「超额 N%」badge, which does require valid usage info.
+  function quotaStatusHtml(q, info) {
+    var html;
+    if (q.banned === true) {
+      html = '<span class="badge badge-red"';
+      if (!isNaN(quotaTimeMs(q.banned_at))) {
+        html += ' title="封禁于 ' + escapeHtml(formatTime(q.banned_at)) + '"';
+      }
+      html += ">封禁</span>";
+    } else {
+      html = q.enabled
+        ? '<span class="badge badge-green">启用</span>'
+        : '<span class="badge badge-red">禁用</span>';
+    }
+    if (info && info.over) {
+      html += ' <span class="badge badge-orange">超额 '
+        + Math.max(1, Math.round(info.pct - 100)) + "%</span>";
+    }
+    return html;
+  }
+
   function loadTrafficQuotas() {
     var tbody = $("#traffic-quota-body");
     tbody.innerHTML = '<tr class="loading-row"><td colspan="6"><div class="spinner"></div></td></tr>';
@@ -1306,18 +1460,18 @@ th.num, td.num {
           return;
         }
         quotas.sort(function(a, b) { return ipCompare(a.ip, b.ip); });
+        var nowMs = quotaNowMs(data.server_time);
         var html = "";
         quotas.forEach(function(q) {
           var commentLabel = q.comment || q.hostname || "—";
-          var statusHtml = q.enabled
-            ? '<span class="badge badge-green">启用</span>'
-            : '<span class="badge badge-red">禁用</span>';
+          var info = quotaUsageInfo(q, nowMs);
+          var statusHtml = quotaStatusHtml(q, info);
           var actionHtml = '<button class="btn btn-sm btn-danger" data-action="delete-traffic-quota" data-qid="' + escapeHtml(q.id) + '">删除</button>';
           html += "<tr>"
             + '<td class="mono">' + escapeHtml(q.ip) + "</td>"
             + "<td>" + escapeHtml(commentLabel) + "</td>"
             + "<td>" + (PERIOD_LABELS[q.period_type] || escapeHtml(q.period_type)) + "</td>"
-            + "<td>" + formatBytes(q.limit_bytes) + "</td>"
+            + "<td>" + quotaCellHtml(q, info, nowMs) + "</td>"
             + "<td>" + statusHtml + "</td>"
             + "<td>" + actionHtml + "</td>"
             + "</tr>";

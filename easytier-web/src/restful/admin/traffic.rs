@@ -10,7 +10,7 @@ use sea_orm::{
 };
 use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::ActiveValue::Set;
-use chrono::Local;
+use chrono::{DateTime, Local};
 
 use super::AdminState;
 use super::peers::{ReportPeersRequest, ReportedUsage};
@@ -44,20 +44,88 @@ fn current_period_key(period_type: &str) -> String {
 /// 'YYYY-MM-DDTHH' and sort lexicographically, so plain string range
 /// filters on period_key are correct.
 fn period_window(period_type: &str) -> (String, String) {
-    use chrono::Datelike as _;
-    let now = Local::now();
-    let now_key = now.format("%Y-%m-%dT%H").to_string();
-    let start_key = match period_type {
-        "hour" => now_key.clone(),
+    period_window_at(period_type, Local::now())
+}
+
+/// `period_window` at a fixed instant: the key range one period sums over.
+/// The end key is the current hour — rows only exist for elapsed hours, so
+/// [start, now] is exactly "usage so far in this period".
+fn period_window_at(period_type: &str, now: DateTime<Local>) -> (String, String) {
+    let (start, _end) = period_bounds_at(period_type, now);
+    (
+        start.format("%Y-%m-%dT%H").to_string(),
+        now.format("%Y-%m-%dT%H").to_string(),
+    )
+}
+
+/// (start, end) of the current period at a fixed instant, `end` exclusive —
+/// the next period start, i.e. the moment the usage counters reset. The
+/// period semantics match `period_window_at`: hour = the current clock
+/// hour, day = the current calendar day, week = the Monday-based calendar
+/// week, month = the calendar month; unknown types fall back to day.
+fn period_bounds_at(period_type: &str, now: DateTime<Local>) -> (DateTime<Local>, DateTime<Local>) {
+    use chrono::{Datelike as _, Timelike as _};
+    let naive = now.naive_local();
+    let start_naive = match period_type {
+        "hour" => naive
+            .date()
+            .and_hms_opt(naive.hour(), 0, 0)
+            .expect("valid wall time"),
         "week" => {
-            let d = now.date_naive();
+            let d = naive.date();
             let monday = d - chrono::Duration::days(d.weekday().num_days_from_monday() as i64);
-            monday.format("%Y-%m-%dT00").to_string()
+            monday.and_hms_opt(0, 0, 0).expect("valid wall time")
         }
-        "month" => now.format("%Y-%m-01T00").to_string(),
-        _ => now.format("%Y-%m-%dT00").to_string(), // day and unknown
+        "month" => chrono::NaiveDate::from_ymd_opt(naive.year(), naive.month(), 1)
+            .expect("valid date")
+            .and_hms_opt(0, 0, 0)
+            .expect("valid wall time"),
+        // day and unknown
+        _ => naive.date().and_hms_opt(0, 0, 0).expect("valid wall time"),
     };
-    (start_key, now_key)
+    let end_naive = match period_type {
+        "hour" => start_naive + chrono::Duration::hours(1),
+        "week" => start_naive + chrono::Duration::days(7),
+        // Calendar arithmetic: a month ends on the 1st of the next month
+        // (handles 28/29/30/31-day months and year rollover).
+        "month" => start_naive
+            .date()
+            .checked_add_months(chrono::Months::new(1))
+            .expect("valid month")
+            .and_hms_opt(0, 0, 0)
+            .expect("valid wall time"),
+        // day and unknown
+        _ => start_naive + chrono::Duration::days(1),
+    };
+    (local_from_naive(start_naive), local_from_naive(end_naive))
+}
+
+/// Interpret a wall-clock (naive) datetime in the machine's local zone.
+/// Every input here is derived from a real instant, and the deployment
+/// zones (Asia/Shanghai, UTC) have no DST, so the mapping is a plain
+/// Single; the fallbacks only keep exotic DST zones from panicking.
+fn local_from_naive(naive: chrono::NaiveDateTime) -> DateTime<Local> {
+    use chrono::TimeZone as _;
+    match Local.from_local_datetime(&naive) {
+        chrono::MappedLocalTime::Single(dt) => dt,
+        // Fold: either mapping preserves the calendar semantics.
+        chrono::MappedLocalTime::Ambiguous(dt, _) => dt,
+        // Gap: the nudged wall time maps cleanly; the last resort (reading
+        // the wall time as UTC) cannot fail.
+        chrono::MappedLocalTime::None => Local
+            .from_local_datetime(&(naive + chrono::Duration::hours(1)))
+            .earliest()
+            .unwrap_or_else(|| Local.from_utc_datetime(&naive)),
+    }
+}
+
+/// RFC3339 with second precision and an explicit numeric offset, e.g.
+/// "2026-12-18T00:00:00+08:00": ECMAScript only guarantees `Date.parse` for
+/// this shape (the entity default serde emits 6 fraction digits, which JS
+/// engines may reject), and the numeric offset makes each value an
+/// absolute instant, independent of the reader's zone.
+fn rfc3339_secs<Tz: chrono::TimeZone>(t: DateTime<Tz>) -> String {
+    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
 }
 
 /// Sum the hourly rows inside the current period window for one IP, i.e.
@@ -71,11 +139,24 @@ async fn sum_hourly_window<C: ConnectionTrait>(
     period_type: &str,
 ) -> Result<i64, sea_orm::DbErr> {
     let (start, end) = period_window(period_type);
+    sum_hourly_window_keys(conn, ip, &start, &end).await
+}
+
+/// The query behind `sum_hourly_window`: the hourly rows of one IP whose
+/// keys fall in the inclusive [start_key, end_key] range, summed. Kept as
+/// its own function so the quota listing can run the enforcement's exact
+/// query (same keys, same sum) at a fixed `now`.
+async fn sum_hourly_window_keys<C: ConnectionTrait>(
+    conn: &C,
+    ip: &str,
+    start_key: &str,
+    end_key: &str,
+) -> Result<i64, sea_orm::DbErr> {
     let rows = traffic_usage::Entity::find()
         .filter(traffic_usage::Column::Ip.eq(ip))
         .filter(traffic_usage::Column::PeriodType.eq("hour"))
-        .filter(traffic_usage::Column::PeriodKey.gte(start))
-        .filter(traffic_usage::Column::PeriodKey.lte(end))
+        .filter(traffic_usage::Column::PeriodKey.gte(start_key))
+        .filter(traffic_usage::Column::PeriodKey.lte(end_key))
         .all(conn)
         .await?;
     Ok(rows.iter().map(|r| r.bytes).sum())
@@ -590,25 +671,54 @@ pub async fn handle_list_quotas(
     let db_conn = state.db.orm_db();
     let quotas = traffic_quota::Entity::find().all(db_conn).await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))))?;
+    // One `now` for the whole response: the usage window, the period bounds
+    // and server_time all derive from the same instant, so `period_end` minus
+    // `server_time` is a coherent "time until reset" that ignores client
+    // clock skew.
+    let now = Local::now();
     // Attach the whitelist comment/hostname so the quota view can show whose
     // device each IP is, same as the usage view does.
-    let labels = whitelist_labels(db_conn, quotas.iter().map(|q| q.ip.clone()).collect()).await;
-    let entries: Vec<serde_json::Value> = quotas
-        .into_iter()
-        .map(|q| {
-            let (comment, hostname) = labels
-                .get(&q.ip)
-                .map(|(c, h)| (c.clone(), h.clone()))
-                .unwrap_or((None, None));
-            let mut entry = serde_json::to_value(&q).unwrap_or_default();
-            if let Some(obj) = entry.as_object_mut() {
-                obj.insert("comment".to_string(), serde_json::json!(comment));
-                obj.insert("hostname".to_string(), serde_json::json!(hostname));
-            }
-            entry
-        })
-        .collect();
-    Ok(Json(serde_json::json!({"quotas": entries})))
+    let ips: Vec<String> = quotas.iter().map(|q| q.ip.clone()).collect();
+    let labels = whitelist_labels(db_conn, ips.clone()).await;
+    // Real ban facts per IP, from the same whitelist rows the enforcement
+    // writes (see `banned_states`).
+    let bans = banned_states(db_conn, ips).await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))))?;
+    let mut entries: Vec<serde_json::Value> = Vec::with_capacity(quotas.len());
+    for q in quotas {
+        let (comment, hostname) = labels
+            .get(&q.ip)
+            .map(|(c, h)| (c.clone(), h.clone()))
+            .unwrap_or((None, None));
+        // The enforcement's own query at the shared `now`: `used_bytes >=
+        // limit_bytes` here means exactly "the next report or sweep would
+        // ban (or keep) this IP". An IP without any hourly rows sums to 0,
+        // and a DB failure fails the whole request rather than understating
+        // usage on some rows.
+        let (start_key, end_key) = period_window_at(&q.period_type, now);
+        let used = sum_hourly_window_keys(db_conn, &q.ip, &start_key, &end_key).await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))))?;
+        let (start, end) = period_bounds_at(&q.period_type, now);
+        // `bans` only holds banned IPs; a banned row may legitimately carry
+        // no banned_at timestamp.
+        let banned = bans.contains_key(&q.ip);
+        let banned_at = bans.get(&q.ip).and_then(|t| *t);
+        let mut entry = serde_json::to_value(&q).unwrap_or_default();
+        if let Some(obj) = entry.as_object_mut() {
+            obj.insert("comment".to_string(), serde_json::json!(comment));
+            obj.insert("hostname".to_string(), serde_json::json!(hostname));
+            obj.insert("used_bytes".to_string(), serde_json::json!(used));
+            obj.insert("period_start".to_string(), serde_json::json!(rfc3339_secs(start)));
+            obj.insert("period_end".to_string(), serde_json::json!(rfc3339_secs(end)));
+            obj.insert("banned".to_string(), serde_json::json!(banned));
+            obj.insert("banned_at".to_string(), serde_json::json!(banned_at.map(rfc3339_secs)));
+        }
+        entries.push(entry);
+    }
+    Ok(Json(serde_json::json!({
+        "quotas": entries,
+        "server_time": rfc3339_secs(now),
+    })))
 }
 
 pub async fn handle_set_quota(
@@ -718,6 +828,37 @@ async fn whitelist_labels(
         }
     }
     labels
+}
+
+/// Real ban facts (banned / banned_at) keyed by IP, read from the same
+/// ip_whitelist rows the enforcement writes — the quota list reports what
+/// actually happened, not what the usage numbers would imply. An IP is
+/// banned iff any of its (possibly duplicate) whitelist rows is banned;
+/// among those rows the latest banned_at wins. Unlike `whitelist_labels`
+/// this propagates errors: silently answering "not banned" on a failed
+/// lookup would misstate a security-relevant fact.
+async fn banned_states(
+    db_conn: &sea_orm::DatabaseConnection,
+    ips: Vec<String>,
+) -> Result<HashMap<String, Option<DateTime<chrono::FixedOffset>>>, sea_orm::DbErr> {
+    let mut states: HashMap<String, Option<DateTime<chrono::FixedOffset>>> = HashMap::new();
+    if ips.is_empty() {
+        return Ok(states);
+    }
+    let wl_rows = ip_whitelist::Entity::find()
+        .filter(ip_whitelist::Column::Ip.is_in(ips))
+        .filter(ip_whitelist::Column::Banned.eq(true))
+        .all(db_conn)
+        .await?;
+    for w in wl_rows {
+        let e = states.entry(w.ip).or_insert(None);
+        // Duplicate whitelist rows: keep the latest ban transition and never
+        // downgrade a known timestamp back to null.
+        if w.banned_at.map_or(false, |t| e.map_or(true, |cur| t > cur)) {
+            *e = w.banned_at;
+        }
+    }
+    Ok(states)
 }
 
 /// Per-IP usage totals over an arbitrary [start, end] window of hours.
@@ -850,6 +991,131 @@ mod tests {
         // month window starts on the 1st
         let (s, _) = period_window("month");
         assert!(s.ends_with("-01T00"), "month start: {}", s);
+    }
+
+    /// Fixed calendar instants (independent of the machine's current date)
+    /// pin down every period boundary: week starts, month/year rollover,
+    /// leap-year February, and the exact-boundary cases.
+    #[test]
+    fn test_period_bounds_at_fixed_instants() {
+        use chrono::TimeZone as _;
+
+        // 2026-12-14 is a Monday; 2026-12-17 is a Thursday.
+        let monday_midnight = Local.with_ymd_and_hms(2026, 12, 14, 0, 0, 0).unwrap();
+        let sunday_night = Local.with_ymd_and_hms(2026, 12, 13, 23, 59, 59).unwrap();
+        let month_start = Local.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+        let year_end_night = Local.with_ymd_and_hms(2026, 12, 31, 23, 59, 59).unwrap();
+        let leap_feb_day = Local.with_ymd_and_hms(2028, 2, 29, 12, 34, 56).unwrap();
+        let leap_feb_mid = Local.with_ymd_and_hms(2028, 2, 10, 0, 30, 0).unwrap();
+        let thursday_evening = Local.with_ymd_and_hms(2026, 12, 17, 20, 36, 41).unwrap();
+
+        // Invariants at every instant and for every period type (including
+        // the unknown-type day fallback): start <= now < end, end is exactly
+        // the next period's start, and the summed keys agree with the bounds.
+        for now in [
+            monday_midnight,
+            sunday_night,
+            month_start,
+            year_end_night,
+            leap_feb_day,
+            leap_feb_mid,
+            thursday_evening,
+        ] {
+            for pt in ["hour", "day", "week", "month", "other"] {
+                let (start, end) = period_bounds_at(pt, now);
+                assert!(start <= now, "{} @ {}: start {} after now", pt, now, start);
+                assert!(now < end, "{} @ {}: end {} not after now", pt, now, end);
+                let (next_start, _) = period_bounds_at(pt, end);
+                assert_eq!(next_start, end, "{} @ {}: end {} is not the next period start", pt, now, end);
+                let (start_key, now_key) = period_window_at(pt, now);
+                assert_eq!(start_key, start.format("%Y-%m-%dT%H").to_string(), "{} @ {}", pt, now);
+                assert_eq!(now_key, now.format("%Y-%m-%dT%H").to_string(), "{} @ {}", pt, now);
+            }
+        }
+
+        // hour floors to the current clock hour
+        let (s, e) = period_bounds_at("hour", thursday_evening);
+        assert_eq!(s, Local.with_ymd_and_hms(2026, 12, 17, 20, 0, 0).unwrap());
+        assert_eq!(e, Local.with_ymd_and_hms(2026, 12, 17, 21, 0, 0).unwrap());
+
+        // day = calendar day; exact midnight belongs to the new day
+        let (s, e) = period_bounds_at("day", sunday_night);
+        assert_eq!(s, Local.with_ymd_and_hms(2026, 12, 13, 0, 0, 0).unwrap());
+        assert_eq!(e, monday_midnight);
+        let (s, e) = period_bounds_at("day", monday_midnight);
+        assert_eq!(s, monday_midnight);
+        assert_eq!(e, Local.with_ymd_and_hms(2026, 12, 15, 0, 0, 0).unwrap());
+
+        // week = Monday 00:00 .. next Monday 00:00; a Sunday belongs to the
+        // previous Monday, and Monday midnight starts a fresh week
+        let (s, e) = period_bounds_at("week", thursday_evening);
+        assert_eq!(s, monday_midnight);
+        assert_eq!(e, Local.with_ymd_and_hms(2026, 12, 21, 0, 0, 0).unwrap());
+        let (s, e) = period_bounds_at("week", sunday_night);
+        assert_eq!(s, Local.with_ymd_and_hms(2026, 12, 7, 0, 0, 0).unwrap());
+        assert_eq!(e, monday_midnight);
+        let (s, _) = period_bounds_at("week", monday_midnight);
+        assert_eq!(s, monday_midnight);
+
+        // month = 1st 00:00 .. next 1st 00:00, across year rollover and
+        // leap-year February (29 days)
+        let (s, e) = period_bounds_at("month", year_end_night);
+        assert_eq!(s, month_start);
+        assert_eq!(e, Local.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap());
+        let (s, e) = period_bounds_at("month", leap_feb_mid);
+        assert_eq!(s, Local.with_ymd_and_hms(2028, 2, 1, 0, 0, 0).unwrap());
+        assert_eq!(e, Local.with_ymd_and_hms(2028, 3, 1, 0, 0, 0).unwrap());
+        let (s, e) = period_bounds_at("day", leap_feb_day);
+        assert_eq!(s, Local.with_ymd_and_hms(2028, 2, 29, 0, 0, 0).unwrap());
+        assert_eq!(e, Local.with_ymd_and_hms(2028, 3, 1, 0, 0, 0).unwrap());
+
+        // unknown period types fall back to day, same as period_window
+        let (s1, e1) = period_bounds_at("other", thursday_evening);
+        let (s2, e2) = period_bounds_at("day", thursday_evening);
+        assert_eq!((s1, e1), (s2, e2));
+    }
+
+    /// The [start_key, end_key] range is inclusive on both ends: rows at
+    /// exactly start and exactly end count, one key before start and one key
+    /// after end do not.
+    #[tokio::test]
+    async fn test_sum_hourly_window_keys_boundaries() {
+        let db = Db::memory_db().await;
+        let rows = [
+            ("2026-12-15T17", 10i64),    // before start: excluded
+            ("2026-12-15T18", 100),      // == start: included
+            ("2026-12-15T20", 1000),     // == end: included
+            ("2026-12-15T21", 10000),    // after end: excluded
+        ];
+        for (key, bytes) in rows {
+            traffic_usage::ActiveModel {
+                ip: Set("10.0.0.5".to_string()),
+                period_type: Set("hour".to_string()),
+                period_key: Set(key.to_string()),
+                bytes: Set(bytes),
+                upload_bytes: Set(bytes / 2),
+                download_bytes: Set(bytes - bytes / 2),
+                updated_at: Set(chrono::Local::now().fixed_offset()),
+                ..Default::default()
+            }
+            .insert(db.orm_db())
+            .await
+            .unwrap();
+        }
+        let sum = sum_hourly_window_keys(db.orm_db(), "10.0.0.5", "2026-12-15T18", "2026-12-15T20")
+            .await
+            .unwrap();
+        assert_eq!(sum, 1100, "only the ==start and ==end rows may count");
+        // a different IP sums to nothing
+        let sum = sum_hourly_window_keys(db.orm_db(), "10.0.0.6", "2026-12-15T18", "2026-12-15T20")
+            .await
+            .unwrap();
+        assert_eq!(sum, 0);
+        // a degenerate single-hour window (start == end) still counts that hour
+        let sum = sum_hourly_window_keys(db.orm_db(), "10.0.0.5", "2026-12-15T20", "2026-12-15T20")
+            .await
+            .unwrap();
+        assert_eq!(sum, 1000);
     }
 
     #[test]
@@ -1337,6 +1603,203 @@ mod tests {
         assert!(q6["hostname"].is_null());
         assert_eq!(q6["period_type"].as_str().unwrap(), "month");
         assert_eq!(q6["limit_bytes"].as_i64().unwrap(), 2000);
+    }
+
+    /// The quota list reports each quota's usage so far in its current
+    /// period — computed by the enforcement's own window query — plus the
+    /// period bounds and server_time derived from one shared instant.
+    #[tokio::test]
+    async fn test_handle_list_quotas_usage_fields() {
+        let db = Db::memory_db().await;
+        register_agent(&db, "10.0.0.2").await;
+        insert_whitelist(&db, "10.0.0.5").await;
+        set_quota(&db, "10.0.0.5", "day", 1000).await;
+        set_quota(&db, "10.0.0.5", "month", 2000).await;
+
+        process_report(&db, &report(Some("10.0.0.2"), vec![entry("10.0.0.5", 600, 300)]))
+            .await
+            .unwrap();
+
+        let state = make_state(db.clone());
+        let resp = handle_list_quotas(axum::Extension(state)).await.unwrap();
+        let body = resp.0;
+        let quotas = body["quotas"].as_array().unwrap();
+        assert_eq!(quotas.len(), 2, "unexpected rows: {:?}", quotas);
+
+        let server_time =
+            chrono::DateTime::parse_from_rfc3339(body["server_time"].as_str().unwrap()).unwrap();
+
+        for pt in ["day", "month"] {
+            let q = quotas
+                .iter()
+                .find(|q| q["ip"].as_str() == Some("10.0.0.5") && q["period_type"].as_str() == Some(pt))
+                .unwrap();
+            // usage equals what the report stored (both windows cover the
+            // current hour), i.e. the enforcement's own sum
+            assert_eq!(q["used_bytes"].as_i64().unwrap(), 900, "{}: used_bytes", pt);
+            let (bytes, up, down) = hour_totals(&db, "10.0.0.5").await;
+            assert_eq!(q["used_bytes"].as_i64().unwrap(), bytes);
+            assert_eq!((bytes, up, down), (900, 600, 300));
+            // one shared "now": period_start <= server_time < period_end
+            let start = chrono::DateTime::parse_from_rfc3339(q["period_start"].as_str().unwrap()).unwrap();
+            let end = chrono::DateTime::parse_from_rfc3339(q["period_end"].as_str().unwrap()).unwrap();
+            assert!(start <= server_time, "{}: period_start {} after server_time {}", pt, start, server_time);
+            assert!(server_time < end, "{}: period_end {} not after server_time {}", pt, end, server_time);
+            // no ban happened: facts are false/null, not missing
+            assert_eq!(q["banned"].as_bool().unwrap(), false, "{}: banned", pt);
+            assert!(q["banned_at"].is_null(), "{}: banned_at", pt);
+        }
+    }
+
+    /// banned / banned_at are the real whitelist facts: false/null under the
+    /// limit; once a report crosses a limit the IP is banned and every quota
+    /// row of that IP reports it, while used_bytes >= limit_bytes holds
+    /// exactly on the over-limit quota.
+    #[tokio::test]
+    async fn test_handle_list_quotas_ban_facts() {
+        let db = Db::memory_db().await;
+        register_agent(&db, "10.0.0.2").await;
+        insert_whitelist(&db, "10.0.0.5").await;
+        insert_whitelist(&db, "10.0.0.7").await;
+        set_quota(&db, "10.0.0.5", "day", 1000).await;
+        set_quota(&db, "10.0.0.5", "month", 100000).await; // same IP, far limit
+        set_quota(&db, "10.0.0.7", "day", 100000).await;
+
+        // Under every limit: nobody banned.
+        process_report(
+            &db,
+            &report(Some("10.0.0.2"), vec![entry("10.0.0.5", 400, 300), entry("10.0.0.7", 10, 0)]),
+        )
+        .await
+        .unwrap();
+
+        let state = make_state(db.clone());
+        let resp = handle_list_quotas(axum::Extension(state.clone())).await.unwrap();
+        for q in resp.0["quotas"].as_array().unwrap() {
+            assert_eq!(q["banned"].as_bool().unwrap(), false, "pre-ban: {}", q);
+            assert!(q["banned_at"].is_null(), "pre-ban: {}", q);
+        }
+
+        // Cross 10.0.0.5's day limit (1000 bytes): the enforcement bans the IP.
+        process_report(&db, &report(Some("10.0.0.2"), vec![entry("10.0.0.5", 200, 100)]))
+            .await
+            .unwrap();
+        let wl = whitelist_row(&db, "10.0.0.5").await.unwrap();
+        assert!(wl.banned);
+        let banned_at = wl.banned_at.unwrap();
+
+        // The list reports the IP-level fact on every quota row of that IP,
+        // with the same ban timestamp and a usage consistent with the fact.
+        let resp = handle_list_quotas(axum::Extension(state)).await.unwrap();
+        for q in resp.0["quotas"].as_array().unwrap() {
+            match q["ip"].as_str().unwrap() {
+                "10.0.0.5" => {
+                    assert_eq!(q["banned"].as_bool().unwrap(), true, "post-ban: {}", q);
+                    let reported =
+                        chrono::DateTime::parse_from_rfc3339(q["banned_at"].as_str().unwrap()).unwrap();
+                    assert_eq!(reported.timestamp(), banned_at.timestamp(), "banned_at");
+                    if q["period_type"].as_str().unwrap() == "day" {
+                        // the over-limit quota: the display number and the
+                        // ban decision must agree
+                        assert!(q["used_bytes"].as_i64().unwrap() >= q["limit_bytes"].as_i64().unwrap(), "{}", q);
+                    } else {
+                        // same IP, other quota: still banned (IP-level),
+                        // this particular quota is not over
+                        assert!(q["used_bytes"].as_i64().unwrap() < q["limit_bytes"].as_i64().unwrap(), "{}", q);
+                    }
+                }
+                "10.0.0.7" => {
+                    assert_eq!(q["banned"].as_bool().unwrap(), false, "other IP: {}", q);
+                    assert!(q["banned_at"].is_null(), "other IP: {}", q);
+                }
+                other => panic!("unexpected ip {}", other),
+            }
+        }
+    }
+
+    /// Every timestamp the quota list emits is second-precision RFC3339 with
+    /// an explicit numeric offset — the exact shape ECMAScript's Date.parse
+    /// guarantees (entity default serde uses 6 fraction digits, which JS
+    /// only accepts implementation-defined).
+    #[tokio::test]
+    async fn test_quota_timestamps_js_parseable() {
+        let db = Db::memory_db().await;
+        register_agent(&db, "10.0.0.2").await;
+        insert_whitelist(&db, "10.0.0.5").await;
+        set_quota(&db, "10.0.0.5", "hour", 10).await; // tiny limit -> banned on report
+        set_quota(&db, "10.0.0.6", "day", 1000).await; // stays unbanned
+        process_report(&db, &report(Some("10.0.0.2"), vec![entry("10.0.0.5", 20, 0)]))
+            .await
+            .unwrap();
+
+        let state = make_state(db.clone());
+        let resp = handle_list_quotas(axum::Extension(state)).await.unwrap();
+        let body = resp.0;
+
+        let st = body["server_time"].as_str().unwrap();
+        assert!(js_rfc3339_secs(st), "server_time: {}", st);
+        assert!(chrono::DateTime::parse_from_rfc3339(st).is_ok());
+
+        for q in body["quotas"].as_array().unwrap() {
+            for field in ["period_start", "period_end"] {
+                let s = q[field].as_str().unwrap();
+                assert!(js_rfc3339_secs(s), "{}: {}", field, s);
+                assert!(chrono::DateTime::parse_from_rfc3339(s).is_ok());
+            }
+            if q["banned"].as_bool().unwrap() {
+                let s = q["banned_at"].as_str().expect("banned_at must be a string when banned");
+                assert!(js_rfc3339_secs(s), "banned_at: {}", s);
+                assert!(chrono::DateTime::parse_from_rfc3339(s).is_ok());
+            } else {
+                assert!(q["banned_at"].is_null(), "banned_at must be null when not banned");
+            }
+        }
+    }
+
+    /// An IP with a quota but not a single hourly usage row reports
+    /// used_bytes == 0 (an integer, never null) — the empty-progress-bar
+    /// case.
+    #[tokio::test]
+    async fn test_list_quotas_zero_usage_without_rows() {
+        let db = Db::memory_db().await;
+        insert_whitelist(&db, "10.0.0.9").await;
+        set_quota(&db, "10.0.0.9", "day", 1000).await;
+
+        let state = make_state(db.clone());
+        let resp = handle_list_quotas(axum::Extension(state)).await.unwrap();
+        let body = resp.0;
+        let quotas = body["quotas"].as_array().unwrap();
+        assert_eq!(quotas.len(), 1, "unexpected rows: {:?}", quotas);
+        let q = &quotas[0];
+        assert!(q["used_bytes"].is_i64(), "used_bytes must be an integer, got {}", q["used_bytes"]);
+        assert_eq!(q["used_bytes"].as_i64().unwrap(), 0);
+        assert_eq!(q["banned"].as_bool().unwrap(), false);
+        assert!(q["banned_at"].is_null());
+        assert!(q["period_start"].is_string());
+        assert!(q["period_end"].is_string());
+        // server_time lives at the top level next to quotas
+        assert!(body["server_time"].is_string());
+        // zero usage rows in the whole database for that IP
+        assert_eq!(hour_totals(&db, "10.0.0.9").await, (0, 0, 0));
+    }
+
+    /// "2026-12-18T00:00:00+08:00": second-precision RFC3339 with an explicit
+    /// numeric offset, checked byte by byte (the dev tree has no regex
+    /// dependency; mirrors `valid_hour_key`'s manual style).
+    fn js_rfc3339_secs(s: &str) -> bool {
+        const SEPARATORS: [(usize, u8); 6] = [(4, b'-'), (7, b'-'), (10, b'T'), (13, b':'), (16, b':'), (22, b':')];
+        let b = s.as_bytes();
+        if s.len() != 25 || (b[19] != b'+' && b[19] != b'-') {
+            return false;
+        }
+        for (i, c) in SEPARATORS {
+            if b[i] != c {
+                return false;
+            }
+        }
+        (0..25).all(|i| {
+            SEPARATORS.iter().any(|(j, _)| *j == i) || i == 19 || b[i].is_ascii_digit()
+        })
     }
 
     /// End-to-end through the real report handler: HMAC verification, usage
