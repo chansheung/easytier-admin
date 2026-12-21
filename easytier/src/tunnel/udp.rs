@@ -768,7 +768,7 @@ impl UdpTunnelConnector {
         socket: Arc<UdpSocket>,
         addr: SocketAddr,
     ) -> Result<Box<dyn super::Tunnel>, super::TunnelError> {
-        tracing::warn!("udp connect: {:?}", self.addr);
+        tracing::debug!("udp connect: {:?}", self.addr);
 
         #[cfg(target_os = "windows")]
         crate::arch::windows::disable_connection_reset(socket.as_ref())?;
@@ -778,7 +778,7 @@ impl UdpTunnelConnector {
         let magic = rand::random();
         let udp_packet = new_syn_packet(conn_id, magic).into_bytes();
         let ret = socket.send_to(&udp_packet, &addr).await?;
-        tracing::warn!(?udp_packet, ?ret, "udp send syn");
+        tracing::debug!(?udp_packet, ?ret, "udp send syn");
 
         // wait sack
         let recv_addr = tokio::time::timeout(

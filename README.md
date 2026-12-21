@@ -636,7 +636,10 @@ A: `easytier-core` 需要创建 TUN 网络设备。
 A: 检查 `WHITELIST_SYNC_URL` 是否正确、admin 是否可达。admin 失联时 agent 会使用最后一次同步的白名单，不会放行新设备。
 
 **Q: 日志中反复出现 `[BIND_DEBUG] auto-bound hostname` 是什么意思？**
-A: 表示某白名单条目的 hostname 为空，核心自动将当前连接设备的主机名绑定到该 IP。如果 admin 自身 IP（如 10.0.10.1）每 30 秒出现此日志，说明 admin 启动时未成功写入自身白名单条目。请检查容器启动日志中是否有 SQLite 错误。
+A: 该调试打印已从代码中移除，自动绑定行为本身不变（某白名单条目的 hostname 为空时，核心仍会自动将当前连接设备的主机名绑定到该 IP）。排查自动绑定问题时，看 `info` 级别日志中的白名单执法日志（绑定/拦截事件）即可，自动绑定路径本身没有更详细级别的日志。
+
+**Q: 为什么日志里看不到直连重试、打洞、OSPF 会话重置类消息了？**
+A: 这些消息（如 `udp connect`、`hole punching task`、`session id mismatch`、`stop ospf sync session`、`sync_route_info failed`）中的传输错误/超时分支已降为 `debug` 级别（协议层拒绝分支仍为 `error`），重试与会话重建行为本身不变，默认日志级别下不再输出；排查连接问题时可将 `RUST_LOG` 调到 `debug` 级别查看。
 
 ## 已修复的 Bug
 
@@ -656,6 +659,8 @@ A: 表示某白名单条目的 hostname 为空，核心自动将当前连接设�
 9. **admin 容器重启重复插入自身 IP 到白名单**：`ip_whitelist` 表主键是自增 `id`（非 `ip`），`INSERT OR IGNORE` 只在主键冲突时跳过，每次重启都插入新行。修复：INSERT 前先 SELECT 检查 IP 是否已存在，已存在则跳过 INSERT。
 
 10. **agent 镜像 EXPOSE 22020 死声明误导多容器端口显示**：`agent.Dockerfile` 声明了 `EXPOSE 22020`，但 agent 容器仅运行 `easytier-core`（监听 `core.toml` 配置的端口，如 22022 / 11010 / 21010），22020 从未被任何进程监听。配合 `--network host` 模式，`docker ps` 会照搬镜像元数据，使每个 agent 容器都显示 22020，造成「多 agent 容器端口冲突」的误导。修复：从 `agent.Dockerfile` 移除 `EXPOSE 22020`。注：admin 镜像（`Dockerfile`）保留 `EXPOSE 11211 22020`，因其 `easytier-admin` 进程确实在 22020 上监听 config-server tunnel 连接。
+
+11. **解密失败日志刷屏**：未授权访客经中继发来的每个数据包都解密失败并逐包打 ERROR，导致日志大量刷屏（如单机单日 40 万行级别）。现改为：每轮失败最多打 2 条 WARN（首条告警与断开时各 1 条，含 peer ID 与路由 IPv4），其余失败静默丢弃。标记断开需同一轮内失败 ≥20 次且时间跨度 ≥10s（避免容器启动时的短暂突发误判）；标记后中继路径在数据面直接丢包、直连则被关闭；标记后静默 10 分钟再次失败才开启新一轮（重新告警）；断开满 5 分钟后复核放行，若失败仍在持续会再次进入新一轮（重新告警与断开）；访客密钥范围变化（版本号变化）时立即清空全部标记恢复通信。三档日志消息均含 `decrypt failed` 字样，便于运维 grep 统计。
 
 ## 许可与致谢
 本项目基于 [EasyTier](https://github.com/EasyTier/EasyTier) 进行二次开发，遵循上游 [LGPL-3.0](LICENSE) 许可证。

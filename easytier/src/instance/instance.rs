@@ -463,10 +463,8 @@ impl Instance {
 
         peer_manager.set_allow_loopback_tunnel(false);
 
-        println!("[WHITELIST_DEBUG] Checking IP_WHITELIST_FILE env var...");
         if let Ok(whitelist_file) = std::env::var("IP_WHITELIST_FILE") {
             global_ctx.set_ip_whitelist_file(whitelist_file.clone());
-            println!("[WHITELIST_DEBUG] IP_WHITELIST_FILE = {}", whitelist_file);
             if let Ok(auto_file) = std::env::var("IP_HOSTNAME_AUTO_FILE") {
                 global_ctx.set_ip_hostname_auto_file(auto_file);
             } else {
@@ -481,22 +479,13 @@ impl Instance {
             let ev_ctx = global_ctx.clone();
             let ev_pm = peer_manager.clone();
             tokio::spawn(async move {
-                println!("[WHITELIST_DEBUG] Periodic task started");
                 loop {
                     tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-                    println!("[WHITELIST_DEBUG] Periodic task running");
                     let whitelist = ctx.load_ip_whitelist();
-                    println!("[WHITELIST_DEBUG] whitelist has {} entries", whitelist.len());
                     let routes = pm.list_routes().await;
-                    println!("[WHITELIST_DEBUG] routes from list_routes(): {} total", routes.len());
-                    for route in &routes {
-                        let ip_str = route.ipv4_addr.as_ref().and_then(|ip| ip.address.as_ref()).map(|a| format!("{}", a));
-                        println!("[WHITELIST_DEBUG] route peer_id={}, ipv4={:?}", route.peer_id, ip_str);
-                    }
                     let mut allowed_peers = Vec::new();
                     for route in &routes {
                         let ip_str = route.ipv4_addr.as_ref().and_then(|ip| ip.address.as_ref()).map(|a| format!("{}", a));
-                        println!("[WHITELIST_DEBUG] checking peer_id={}, ipv4={:?}", route.peer_id, ip_str);
                         if let Some(ip) = ip_str {
                             let whitelist_ip_match = whitelist.iter().any(|e| e.ip == ip);
                             if whitelist_ip_match {
@@ -520,7 +509,6 @@ impl Instance {
                                         // hostname is None or "" — allow peer, auto-bind for both
                                         if !route.hostname.is_empty() {
                                             ctx.bind_hostname(&ip, &route.hostname);
-                                            println!("[BIND_DEBUG] auto-bound hostname '{}' to IP {}", route.hostname, ip);
                                         }
                                         allowed_peers.push(route.peer_id);
                                     }
@@ -547,7 +535,6 @@ impl Instance {
                 }
             });
             tokio::spawn(async move {
-                println!("[WHITELIST_DEBUG] Event-driven task started, subscribing to events");
                 let mut rx = ev_ctx.subscribe();
                 loop {
                     match rx.recv().await {

@@ -1169,7 +1169,7 @@ impl SyncRouteSession {
 
     fn update_dst_session_id(&self, session_id: SessionId) {
         if session_id != self.dst_session_id.load(Ordering::Relaxed) {
-            tracing::warn!(?self, ?session_id, "session id mismatch, clear saved info.");
+            tracing::debug!(?self, ?session_id, "session id mismatch, clear saved info.");
             self.dst_session_id.store(session_id, Ordering::Relaxed);
             self.dst_saved_conn_bitmap_version.clear();
             self.dst_saved_peer_info_versions.clear();
@@ -1732,7 +1732,7 @@ impl PeerRouteServiceImpl {
             .await;
 
         if let Err(e) = &ret {
-            tracing::error!(
+            tracing::debug!(
                 ?ret,
                 ?my_peer_id,
                 ?dst_peer_id,
@@ -1949,7 +1949,7 @@ impl RouteSessionManager {
     }
 
     fn stop_session(&self, peer_id: PeerId) -> Result<(), Error> {
-        tracing::warn!(?peer_id, "stop ospf sync session");
+        tracing::debug!(?peer_id, "stop ospf sync session");
         let Some(service_impl) = self.service_impl.upgrade() else {
             return Err(Error::Stopped);
         };

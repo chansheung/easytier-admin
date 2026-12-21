@@ -546,7 +546,6 @@ impl GlobalCtx {
 
     pub fn bind_hostname(&self, ip: &str, hostname: &str) {
         if hostname.is_empty() {
-            println!("[BIND_DEBUG] bind_hostname called with empty hostname for IP {}, skipping", ip);
             return;
         }
         let path = self.ip_hostname_auto_file.lock().unwrap().clone();

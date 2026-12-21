@@ -89,10 +89,10 @@ where
                     match task.await {
                         Ok(Ok(_)) => {}
                         Ok(Err(task_ret)) => {
-                            tracing::error!(?task_ret, "hole punching task failed");
+                            tracing::debug!(?task_ret, "hole punching task failed");
                         }
                         Err(e) => {
-                            tracing::error!(?e, "hole punching task aborted");
+                            tracing::debug!(?e, "hole punching task aborted");
                         }
                     }
                 }

@@ -15,6 +15,7 @@ use crate::{
         stun::MockStunInfoCollector,
         PeerId,
     },
+    peers::decrypt_fail::DecryptFailPolicy,
     proto::common::NatType,
     tunnel::ring::create_ring_tunnel_pair,
 };
@@ -40,6 +41,61 @@ pub async fn create_mock_peer_manager_with_name(network_name: String) -> Arc<Pee
     let g =
         get_mock_global_ctx_with_network(Some(NetworkIdentity::new(network_name, "".to_string())));
     let peer_mgr = Arc::new(PeerManager::new(RouteAlgoType::Ospf, g, s));
+    peer_mgr.run().await.unwrap();
+    peer_mgr
+}
+
+/// Load guest identities the production way: write the extra-secrets JSON
+/// file and run the loader, so both the accepted identities AND the
+/// data-plane cipher secrets are registered. (`set_extra_network_identities`
+/// alone leaves the cipher list empty and the peer cannot decrypt guest
+/// traffic at all.)
+pub fn load_extra_guest_secrets(
+    g: &crate::common::global_ctx::ArcGlobalCtx,
+    extras: &[NetworkIdentity],
+) {
+    let rows: Vec<serde_json::Value> = extras
+        .iter()
+        .map(|i| {
+            serde_json::json!({
+                "secret": i.network_secret.clone().unwrap_or_default(),
+                "expires_at": null,
+            })
+        })
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("extra_secrets.json");
+    std::fs::write(&file, serde_json::to_string(&rows).unwrap()).unwrap();
+    g.set_extra_secrets_file(file.to_str().unwrap().to_string());
+    g.load_extra_identities_from_json();
+}
+
+/// Peer manager with an explicit network identity (main or guest secret),
+/// guest-extras and an optional decrypt-fail policy, for the decrypt-failure
+/// integration tests. Mirrors `create_mock_peer_manager_with_ipv4` (traffic
+/// accounting recorder force-enabled so its snapshot can be asserted).
+pub async fn create_mock_peer_manager_with_identity(
+    ipv4: &str,
+    identity: NetworkIdentity,
+    extras: Vec<NetworkIdentity>,
+    policy: Option<DecryptFailPolicy>,
+) -> Arc<PeerManager> {
+    let (s, _r) = create_packet_recv_chan();
+    let config = TomlConfigLoader::default();
+    config.set_inst_name(format!("test_{}", config.get_id()));
+    config.set_network_identity(identity);
+    config.set_ipv4(Some(ipv4.parse().unwrap()));
+    let g = Arc::new(GlobalCtx::new(config));
+    g.replace_stun_info_collector(Box::new(MockStunInfoCollector {
+        udp_nat_type: NatType::Unknown,
+    }));
+    load_extra_guest_secrets(&g, &extras);
+    let mut peer_mgr = PeerManager::new(RouteAlgoType::Ospf, g, s);
+    assert!(peer_mgr.enable_ip_usage_recorder_for_test());
+    if let Some(policy) = policy {
+        peer_mgr.set_decrypt_fail_policy_for_test(policy);
+    }
+    let peer_mgr = Arc::new(peer_mgr);
     peer_mgr.run().await.unwrap();
     peer_mgr
 }
@@ -432,6 +488,253 @@ mod ip_usage_tests {
         // nothing accounted anywhere: proxy network hosts are not user ips
         assert_eq!(inst3.get_ip_usage_recorder().unwrap().take_snapshot().len(), 0);
         assert_eq!(inst2.get_ip_usage_recorder().unwrap().take_snapshot().len(), 0);
+    }
+}
+
+/// In-process integration tests for the sustained decrypt-failure handling
+/// (blueprint ①). Topology mirrors the production guest setup: `a` only
+/// accepts the main secret, `b` (the agent) accepts the main secret plus a
+/// guest identity, `c` is a guest using only its own secret and dials `b`
+/// as a CLIENT, exactly like a production guest dialing an agent. `c`'s
+/// data-plane packets are end-to-end encrypted with the guest key: the
+/// relay `b` forwards them without decrypting, so the decrypt failures (and
+/// the marks) happen on `a` only.
+mod decrypt_fail_tests {
+    use super::*;
+    use crate::tunnel::common::tests::wait_for_condition;
+
+    /// Tightened policy: disconnect after 5 failures spanning >= 1s
+    /// (production: 20 failures / 10s).
+    fn tight_policy() -> DecryptFailPolicy {
+        DecryptFailPolicy {
+            min_count: 5,
+            min_span: Duration::from_secs(1),
+            readmit_after: Duration::from_secs(300),
+            episode_quiet: Duration::from_secs(600),
+        }
+    }
+
+    fn make_ipv4_packet(
+        src: Ipv4Addr,
+        dst: Ipv4Addr,
+        payload: usize,
+    ) -> crate::tunnel::packet_def::ZCPacket {
+        let mut buf = vec![0u8; 20 + 8 + payload];
+        let mut pkt = MutableIpv4Packet::new(&mut buf).unwrap();
+        pkt.set_version(4);
+        pkt.set_header_length(5);
+        pkt.set_total_length((20 + 8 + payload) as u16);
+        pkt.set_next_level_protocol(pnet::packet::ip::IpNextHeaderProtocols::Icmp);
+        pkt.set_source(src);
+        pkt.set_destination(dst);
+        crate::tunnel::packet_def::ZCPacket::new_with_payload(&buf)
+    }
+
+    /// `c` keeps sending inner IPv4 packets to `a`'s virtual IP until the
+    /// task is aborted. Returns the join handle.
+    fn spawn_packet_sender(
+        c: Arc<PeerManager>,
+        src: Ipv4Addr,
+        dst: Ipv4Addr,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            loop {
+                let _ = c
+                    .send_msg_by_ip(make_ipv4_packet(src, dst, 64), std::net::IpAddr::V4(dst))
+                    .await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        })
+    }
+
+    /// Builds the relay topology a(.1, main only) - b(.2, main+guest extra)
+    /// - c(.3, guest only, dials b as client) with `a` using the tight
+    /// decrypt-fail policy.
+    async fn relay_topology(
+        net: &str,
+    ) -> (Arc<PeerManager>, Arc<PeerManager>, Arc<PeerManager>) {
+        let main = || NetworkIdentity::new(net.to_string(), "main".to_string());
+        let guest = || NetworkIdentity::new(net.to_string(), "guest".to_string());
+
+        let a = create_mock_peer_manager_with_identity("10.144.145.1", main(), vec![], Some(tight_policy()))
+            .await;
+        let b = create_mock_peer_manager_with_identity("10.144.145.2", main(), vec![guest()], None)
+            .await;
+        let c = create_mock_peer_manager_with_identity("10.144.145.3", guest(), vec![], None)
+            .await;
+
+        connect_peer_manager(a.clone(), b.clone()).await;
+        // c dials b as a client: the server-side handshake echoes the
+        // guest's digest only because b accepts the guest identity, which
+        // is what lets a guest with its own secret connect at all.
+        connect_peer_manager(c.clone(), b.clone()).await;
+
+        wait_route_appear(a.clone(), b.clone()).await.unwrap();
+        wait_route_appear(b.clone(), c.clone()).await.unwrap();
+        wait_route_appear(a.clone(), c.clone()).await.unwrap();
+
+        (a, b, c)
+    }
+
+    #[tokio::test]
+    async fn test_relayed_guest_decrypt_fail_marks_and_drops() {
+        let (a, b, c) = relay_topology("df-relay").await;
+        let c_id = c.my_peer_id();
+        let a_ip: Ipv4Addr = "10.144.145.1".parse().unwrap();
+        let c_ip: Ipv4Addr = "10.144.145.3".parse().unwrap();
+
+        let sender = spawn_packet_sender(c.clone(), c_ip, a_ip);
+
+        // a marks the guest as disconnected: >= 5 failures spanning >= 1s
+        wait_for_condition(
+            || async {
+                a.decrypt_fail_tracker()
+                    .get(c_id)
+                    .map(|e| e.disconnected_at.is_some())
+                    .unwrap_or(false)
+            },
+            Duration::from_secs(10),
+        )
+        .await;
+
+        // The mark lives in the tracker only, never in the whitelist-owned
+        // blocked set (that set is cleared by whitelist changes and the 30s
+        // whitelist loop would unblock it).
+        assert!(!a.get_global_ctx().is_peer_blocked(c_id));
+
+        // Whitelist activity must not clear the mark: the 30s whitelist
+        // loop's unblock_peer, and a whitelist file change + reload (which
+        // clears GlobalCtx::blocked_peers) both leave the tracker intact.
+        let dir = tempfile::tempdir().unwrap();
+        let wl = dir.path().join("whitelist.json");
+        a.get_global_ctx()
+            .set_ip_whitelist_file(wl.to_str().unwrap().to_string());
+        std::fs::write(&wl, r#"[{"ip":"10.144.145.1","hostname":null}]"#).unwrap();
+        let _ = a.get_global_ctx().load_ip_whitelist();
+        a.get_global_ctx().unblock_peer(c_id);
+        std::fs::write(
+            &wl,
+            r#"[{"ip":"10.144.145.1","hostname":null},{"ip":"10.144.145.2","hostname":null}]"#,
+        )
+        .unwrap();
+        let _ = a.get_global_ctx().load_ip_whitelist();
+        assert!(!a.get_global_ctx().is_peer_blocked(c_id));
+        assert!(
+            a.decrypt_fail_tracker()
+                .get(c_id)
+                .map(|e| e.disconnected_at.is_some())
+                .unwrap_or(false),
+            "decrypt-fail mark must survive unblock_peer and whitelist reload"
+        );
+
+        // The authorized agent path is unaffected: b still has the guest
+        // connection and the route to it (the recheck predicate is the
+        // route table, not the peer map, so the mark on a is not pruned).
+        wait_for_condition(
+            || async { b.get_peer_map().list_peers_with_conn().await.contains(&c_id) },
+            Duration::from_secs(3),
+        )
+        .await;
+        wait_route_appear(b.clone(), c.clone()).await.unwrap();
+
+        // a never decrypted c's packets: nothing is accounted on a.
+        let snapshot = a.get_ip_usage_recorder().unwrap().take_snapshot();
+        assert!(
+            snapshot.is_empty(),
+            "undecryptable traffic must not be accounted: {:?}",
+            snapshot
+        );
+
+        sender.abort();
+    }
+
+    #[tokio::test]
+    async fn test_decrypt_fail_clears_when_scope_widens() {
+        let (a, _b, c) = relay_topology("df-widen").await;
+        let c_id = c.my_peer_id();
+        let a_ip: Ipv4Addr = "10.144.145.1".parse().unwrap();
+        let c_ip: Ipv4Addr = "10.144.145.3".parse().unwrap();
+
+        let sender = spawn_packet_sender(c.clone(), c_ip, a_ip);
+        wait_for_condition(
+            || async {
+                a.decrypt_fail_tracker()
+                    .get(c_id)
+                    .map(|e| e.disconnected_at.is_some())
+                    .unwrap_or(false)
+            },
+            Duration::from_secs(10),
+        )
+        .await;
+
+        // Widen the scope: a now accepts the guest identity (and its
+        // data-plane key, loaded the production way from the secrets
+        // file). The secret-set version changes, which clears the whole
+        // tracker table (blueprint pitfall 4) - the guest recovers on its
+        // next packet, not after the 30s recheck.
+        let guest = NetworkIdentity::new("df-widen".to_string(), "guest".to_string());
+        load_extra_guest_secrets(&a.get_global_ctx(), &[guest]);
+
+        // within 5s the entry is gone ...
+        wait_for_condition(
+            || async { a.decrypt_fail_tracker().get(c_id).is_none() },
+            Duration::from_secs(5),
+        )
+        .await;
+        // ... and while c keeps sending, it is not re-marked: a decrypts the
+        // guest-keyed packets successfully now.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(
+            a.decrypt_fail_tracker().get(c_id).is_none(),
+            "successfully decrypting traffic must not re-mark the peer"
+        );
+
+        sender.abort();
+    }
+
+    #[tokio::test]
+    async fn test_direct_guest_conn_closed_on_sustained_decrypt_fail() {
+        let main = || NetworkIdentity::new("df-direct".to_string(), "main".to_string());
+        let guest = || NetworkIdentity::new("df-direct".to_string(), "guest".to_string());
+
+        // a accepts the guest secret at first, c dials it directly.
+        let a = create_mock_peer_manager_with_identity(
+            "10.144.145.1",
+            main(),
+            vec![guest()],
+            Some(tight_policy()),
+        )
+        .await;
+        let c =
+            create_mock_peer_manager_with_identity("10.144.145.3", guest(), vec![], None).await;
+        connect_peer_manager(c.clone(), a.clone()).await;
+        wait_route_appear(a.clone(), c.clone()).await.unwrap();
+
+        // Revoke the guest secret: the live connection keeps running but
+        // its data-plane packets can no longer be decrypted.
+        a.get_global_ctx().set_extra_network_identities(vec![]);
+
+        let c_id = c.my_peer_id();
+        let a_ip: Ipv4Addr = "10.144.145.1".parse().unwrap();
+        let c_ip: Ipv4Addr = "10.144.145.3".parse().unwrap();
+        let sender = spawn_packet_sender(c.clone(), c_ip, a_ip);
+
+        // The decrypt-fail path closes the direct connection well before
+        // the 30s identity revalidation could.
+        wait_for_condition(
+            || async { !a.get_peer_map().list_peers().await.contains(&c_id) },
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(
+            a.decrypt_fail_tracker()
+                .get(c_id)
+                .map(|e| e.disconnected_at.is_some())
+                .unwrap_or(false),
+            "the connection must have been closed by the decrypt-fail tracker"
+        );
+
+        sender.abort();
     }
 }
 

@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     fmt::Debug,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{atomic::AtomicBool, Arc, Weak},
@@ -54,6 +55,7 @@ use crate::{
 
 use super::{
     create_packet_recv_chan,
+    decrypt_fail::{DecryptFailPolicy, DecryptFailTracker, Decision},
     encrypt::{Encryptor, MultiKeyEncryptor, NullCipher},
     foreign_network_client::ForeignNetworkClient,
     foreign_network_manager::{ForeignNetworkManager, GlobalForeignNetworkAccessor},
@@ -158,6 +160,12 @@ pub struct PeerManager {
     // re-validate connected peers when the guest secret set changes
     // (revocation / expiry must tear down live connections).
     conn_identities: Arc<DashMap<PeerId, NetworkIdentity>>,
+
+    // Sustained decrypt-failure marks (blueprint ①). Deliberately separate
+    // from GlobalCtx::blocked_peers, which is owned by the IP-whitelist /
+    // quota-ban machinery (30s unblock loop + whitelist-change clears) and
+    // would undo our marks.
+    decrypt_fail: Arc<DecryptFailTracker>,
 
     data_compress_algo: CompressorAlgo,
 
@@ -345,6 +353,7 @@ impl PeerManager {
             encryptor,
             peer_keys,
             conn_identities: Arc::new(DashMap::new()),
+            decrypt_fail: Arc::new(DecryptFailTracker::new(DecryptFailPolicy::default())),
             data_compress_algo,
 
             exit_nodes,
@@ -370,6 +379,20 @@ impl PeerManager {
     pub fn enable_ip_usage_recorder_for_test(&mut self) -> bool {
         self.ip_usage_recorder = IpUsageRecorder::from_global_ctx(&self.global_ctx).map(Arc::new);
         self.ip_usage_recorder.is_some()
+    }
+
+    /// Test accessor for the decrypt-failure tracker.
+    #[cfg(test)]
+    pub fn decrypt_fail_tracker(&self) -> Arc<DecryptFailTracker> {
+        self.decrypt_fail.clone()
+    }
+
+    /// Test-only policy override for the decrypt-failure tracker (tightened
+    /// thresholds). Best called before `run()`; swapping the policy clears
+    /// accumulated marks.
+    #[cfg(test)]
+    pub fn set_decrypt_fail_policy_for_test(&mut self, policy: DecryptFailPolicy) {
+        self.decrypt_fail.set_policy(policy);
     }
 
     pub fn set_allow_loopback_tunnel(&self, allow_loopback_tunnel: bool) {
@@ -721,6 +744,7 @@ impl PeerManager {
 
         let compress_tx_bytes_before = self.self_tx_counters.compress_tx_bytes_before.clone();
         let compress_tx_bytes_after = self.self_tx_counters.compress_tx_bytes_after.clone();
+        let decrypt_fail = self.decrypt_fail.clone();
         let ip_usage_recorder = self.ip_usage_recorder.clone();
         let compress_rx_bytes_before =
             stats_mgr.get_counter(MetricName::CompressionBytesRxBefore, label_set.clone());
@@ -796,10 +820,75 @@ impl PeerManager {
                         tracing::error!(?ret, ?to_peer_id, ?from_peer_id, "forward packet error");
                     }
                 } else {
+                    // Inbound packet addressed to this node. The sustained
+                    // decrypt-failure drop gate lives here and only here:
+                    // before decrypt_from, only for packets from other
+                    // peers. The forward branch above stays untouched
+                    // (relayed guest traffic to other nodes must not be
+                    // affected) and self-originated packets are never
+                    // marked.
+                    if from_peer_id != my_peer_id {
+                        // A changed guest-secret set (scope widened/revoked)
+                        // invalidates every mark immediately, so a gated
+                        // peer recovers on its next packet instead of
+                        // waiting for the recheck.
+                        decrypt_fail
+                            .note_secrets_version(global_ctx.get_extra_secrets_version());
+                        if decrypt_fail.is_disconnected(from_peer_id, Instant::now()) {
+                            continue;
+                        }
+                    }
+
                     if let Err(e) = peer_keys.decrypt_from(from_peer_id, &mut ret) {
-                        tracing::error!(?e, "decrypt failed");
+                        if from_peer_id == my_peer_id {
+                            // never marked (blueprint): keep it quiet
+                            tracing::debug!(?e, ?from_peer_id, "decrypt failed");
+                            continue;
+                        }
+                        match decrypt_fail.on_failure(
+                            from_peer_id,
+                            Instant::now(),
+                            global_ctx.get_extra_secrets_version(),
+                        ) {
+                            Decision::FirstWarn => {
+                                let route_ipv4 = Self::route_ipv4_of(&route, from_peer_id).await;
+                                tracing::warn!(
+                                    ?from_peer_id,
+                                    ?route_ipv4,
+                                    ?e,
+                                    "decrypt failed from peer (first in episode)"
+                                );
+                            }
+                            Decision::Disconnect => {
+                                let route_ipv4 = Self::route_ipv4_of(&route, from_peer_id).await;
+                                tracing::warn!(
+                                    ?from_peer_id,
+                                    ?route_ipv4,
+                                    ?e,
+                                    "decrypt failed sustained, disconnecting peer and dropping its packets"
+                                );
+                                // Close every direct connection to this peer
+                                // (mirrors run_identity_revalidation_routine).
+                                // For relayed guests this is a no-op: their
+                                // packets reach us through another peer, so
+                                // the drop gate above is what silences them.
+                                if let Some(conns) = peers.list_peer_conns(from_peer_id).await {
+                                    for c in conns {
+                                        if let Ok(conn_id) = c.conn_id.parse::<PeerConnId>() {
+                                            let _ = peers
+                                                .close_peer_conn(from_peer_id, &conn_id)
+                                                .await;
+                                        }
+                                    }
+                                }
+                            }
+                            Decision::Silent => {
+                                tracing::debug!(?e, ?from_peer_id, "decrypt failed");
+                            }
+                        }
                         continue;
                     }
+                    decrypt_fail.on_success(from_peer_id);
 
                     self_rx_bytes.add(buf_len as u64);
                     self_rx_packets.inc();
@@ -854,6 +943,49 @@ impl PeerManager {
                 }
             }
             panic!("done_peer_recv");
+        });
+    }
+
+    /// Route IPv4 of a peer, used by the decrypt-failure WARN lines (looked
+    /// up once per event). None when the route table does not know the peer.
+    async fn route_ipv4_of(
+        route: &(dyn Route + Send + Sync),
+        peer_id: PeerId,
+    ) -> Option<Ipv4Addr> {
+        route
+            .get_peer_info(peer_id)
+            .await
+            .and_then(|info| info.ipv4_addr)
+            .map(Ipv4Addr::from)
+    }
+
+    /// Periodic recheck of decrypt-failure marks (blueprint ①): every 30s,
+    /// prune marks of peers that left the route table and re-admit peers
+    /// disconnected for `readmit_after`. The `known` predicate is the ROUTE
+    /// TABLE on purpose: peers whose traffic reaches us through a relay (the
+    /// typical decrypt-failure source) are not in the local peer map, so a
+    /// peer-map predicate would prune the mark within 30s and degenerate
+    /// into one WARN per recheck. A changed guest-secret set is also picked
+    /// up here, covering peers that stopped sending (silent gated peers).
+    async fn run_decrypt_fail_recheck_routine(&self) {
+        let tracker = self.decrypt_fail.clone();
+        let route = self.get_route();
+        let global_ctx = self.global_ctx.clone();
+        self.tasks.lock().await.spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                tracker.note_secrets_version(global_ctx.get_extra_secrets_version());
+                let known: HashSet<PeerId> = route
+                    .list_routes()
+                    .await
+                    .into_iter()
+                    .map(|r| r.peer_id)
+                    .collect();
+                let tracked = tracker.recheck(Instant::now(), &known);
+                if tracked > 0 {
+                    tracing::debug!(tracked, "decrypt fail tracker recheck done");
+                }
+            }
         });
     }
 
@@ -1418,6 +1550,7 @@ impl PeerManager {
         self.start_peer_recv().await;
         self.run_clean_peer_without_conn_routine().await;
         self.run_identity_revalidation_routine().await;
+        self.run_decrypt_fail_recheck_routine().await;
 
         self.run_foriegn_network().await;
 
